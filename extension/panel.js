@@ -73,10 +73,13 @@
       top: 50%;
       right: 0;
       transform: translateY(-50%);
-      /* The visible rail is 4px wide, which is a miserable hover target, so
-         the dock carries a transparent 32px apron on its left. The rail looks
-         like a sliver but behaves like a button. */
-      padding: 20px 0 20px 32px;
+      /* No padding: the dock is exactly the rail's footprint, so the hover
+         target is the blue sliver and nothing more. Anything wider reaches into
+         the page and fires the card when the pointer was only passing by — a
+         scrollbar and a page's own right-edge controls both live here. Once the
+         card slides out it becomes part of the hover region itself, so the
+         sliver only has to catch the approach, not hold the card open. */
+      padding: 0;
       font-family: ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
       font-size: 13px;
       line-height: 1.4;
@@ -93,7 +96,6 @@
     .rail {
       width: 4px;
       height: 64px;
-      margin-left: auto;
       border-radius: 3px 0 0 3px;
       background: #396cd8;
       opacity: 0.45;
