@@ -1,5 +1,5 @@
 // Keep the learning pipeline in the worker so closing the popup doesn't cancel it.
-import { ready, run_add_learning, run_focus_page_learning } from "./background_wasm.js";
+import { ready, clear_history, run_add_learning, run_focus_page_learning } from "./background_wasm.js";
 
 ready.catch((error) => console.error("[OWLS] Could not load the worker:", error));
 
@@ -35,11 +35,44 @@ const handlers = {
     await ready;
     await run_focus_page_learning(tabId, documentId, url, message.dateOverride, message.summaryApproved === true);
   },
+
+  async get_learning_draft(_message, sender) {
+    const key = formDraftKey(sender);
+    const stored = await chrome.storage.session.get(key);
+    return { draft: stored[key] };
+  },
+
+  async learning_draft_filled(_message, sender) {
+    await chrome.storage.session.remove(formDraftKey(sender));
+  },
+
+  async clear_history(_message, sender) {
+    if (!isPopup(sender)) throw new Error("Open the OWLS popup to clear history.");
+    await ready;
+    await clear_history();
+  },
 };
 
 function isPopup(sender) {
   return sender.url === chrome.runtime.getURL("index.html");
 }
+
+function formDraftKey(sender) {
+  const url = new URL(sender.url ?? "about:blank");
+  if (!sender.tab || sender.frameId !== 0 || url.origin !== "https://yourlearning.ibm.com"
+    || !["/add-learning", "/add-learning/"].includes(url.pathname)) {
+    throw new Error("Only the YourLearning form can read its draft.");
+  }
+  return `learning_draft:${sender.tab.id}`;
+}
+
+chrome.tabs.onRemoved.addListener((tabId) => {
+  chrome.storage.session.remove(`learning_draft:${tabId}`).catch(console.error);
+});
+
+chrome.runtime.onInstalled.addListener(({ reason }) => {
+  if (reason === "update") chrome.storage.local.remove("PENDING_ADD_LEARNING").catch(console.error);
+});
 
 function isWebUrl(url) {
   return /^https?:\/\//.test(url ?? "");

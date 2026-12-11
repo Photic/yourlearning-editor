@@ -435,7 +435,7 @@ fn LearningSummary(entry: HistoryEntry) -> Element {
 
     rsx! {
         div { class: "summary",
-            div { class: "summary-heading", "YourLearning — Latest Entry" }
+            div { class: "summary-heading", "YourLearning — Latest Draft" }
             div { class: "summary-sep" }
             div { class: "summary-row",
                 span { class: "summary-label", "Title" }
@@ -567,7 +567,7 @@ fn HistoryTab() -> Element {
                             true,
                             Callback::new(move |_| {
                                 spawn(async move {
-                                    match storage::clear_history().await {
+                                    match crate::browser::clear_history_in_background().await {
                                         Ok(()) => entries.set(Vec::new()),
                                         Err(e) => show_info_toast(
                                             toast,
@@ -657,8 +657,7 @@ fn HelpTab() -> Element {
                 }
                 li {
                     strong { "The extension fills the form. " }
-                    "This extension's content script reads the data and populates every field automatically. "
-                    "Review the details, then submit."
+                    "The extension fills in your draft. Choose an activity type if needed, review the details, then submit."
                 }
             }
 
@@ -667,9 +666,10 @@ fn HelpTab() -> Element {
             div { class: "faq-item",
                 p { class: "faq-q", "The form didn't auto-fill — what happened?" }
                 p { class: "faq-a",
-                    "Make sure the extension is enabled in "
+                    "Reload the YourLearning tab to retry autofill. If it still doesn't work, fill it in manually. "
+                    "Check that the extension is enabled in "
                     span { class: "mono", "chrome://extensions" }
-                    ", then try adding the learning again."
+                    "."
                 }
             }
 

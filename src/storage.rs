@@ -1,4 +1,5 @@
 use dioxus_logger::tracing;
+use futures_util::lock::Mutex;
 use js_sys::{Array, Object, Promise, Reflect};
 use serde::{Deserialize, Serialize};
 use wasm_bindgen::prelude::*;
@@ -13,6 +14,8 @@ extern "C" {
 }
 
 const HISTORY_KEY: &str = "learning_history";
+// Both writes and clears run in the service worker.
+static HISTORY_WRITE: Mutex<()> = Mutex::new(());
 
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -78,10 +81,9 @@ pub async fn add_history(
     date: &str,
     info: Option<AnalyticsInfo>,
 ) -> Result<(), String> {
+    let _write = HISTORY_WRITE.lock().await;
     let mut entries = get_all_history().await?;
-    // An entry with a matching title is replaced by the new one and bumped
-    // to the top, rather than kept alongside it or left stale further down.
-    entries.retain(|entry| entry.title != title);
+    entries.retain(|entry| entry.url != url);
     entries.insert(
         0,
         HistoryEntry {
@@ -130,6 +132,7 @@ fn is_quota_error(message: &str) -> bool {
 
 /// Deletes all stored history entries.
 pub async fn clear_history() -> Result<(), String> {
+    let _write = HISTORY_WRITE.lock().await;
     let entries: Vec<HistoryEntry> = Vec::new();
     let value = serde_wasm_bindgen::to_value(&entries).map_err(|e| e.to_string())?;
     let items = Object::new();

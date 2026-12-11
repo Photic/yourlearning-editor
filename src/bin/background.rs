@@ -21,3 +21,8 @@ pub async fn run_focus_page_learning(
 ) -> Result<(), String> {
     owls_ui::learning::run_focus_page_learning(tab_id, &document_id, &url, &date_override, summary_approved).await
 }
+
+#[wasm_bindgen]
+pub async fn clear_history() -> Result<(), String> {
+    owls_ui::storage::clear_history().await
+}

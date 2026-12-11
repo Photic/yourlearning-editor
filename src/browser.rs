@@ -10,8 +10,17 @@ extern "C" {
     #[wasm_bindgen(js_namespace = ["chrome", "tabs"], js_name = get)]
     fn tabs_get(tab_id: i32) -> js_sys::Promise;
 
+    #[wasm_bindgen(js_namespace = ["chrome", "tabs"], js_name = update)]
+    fn tabs_update(tab_id: i32, properties: JsValue) -> js_sys::Promise;
+
     #[wasm_bindgen(js_namespace = ["chrome", "tabs"], js_name = remove)]
     fn tabs_remove(tab_id: i32) -> js_sys::Promise;
+
+    #[wasm_bindgen(js_namespace = ["chrome", "storage", "session"], js_name = set)]
+    fn session_set(items: JsValue) -> js_sys::Promise;
+
+    #[wasm_bindgen(js_namespace = ["chrome", "storage", "session"], js_name = remove)]
+    fn session_remove(key: &str) -> js_sys::Promise;
 
     #[wasm_bindgen(js_namespace = ["chrome", "scripting"], js_name = executeScript)]
     fn scripting_execute_script(injection: JsValue) -> js_sys::Promise;
@@ -58,15 +67,39 @@ extern "C" {
     fn page_dom_extractor() -> JsValue;
 }
 
-/// Opens `url` in a new browser tab, the extension equivalent of
-/// `tauri_plugin_opener`'s `open_url`.
-pub async fn open_tab(url: &str) -> Result<(), String> {
-    let properties = Object::new();
-    Reflect::set(&properties, &"url".into(), &url.into()).map_err(|e| js_err(&e))?;
-    wasm_bindgen_futures::JsFuture::from(tabs_create(properties.into()))
+/// Store the draft for the new tab before it can load the form.
+pub async fn open_prefilled_tab(url: &str, draft: JsValue) -> Result<(), String> {
+    let blank = Object::new();
+    Reflect::set(&blank, &"url".into(), &"about:blank".into()).map_err(|e| js_err(&e))?;
+    Reflect::set(&blank, &"active".into(), &false.into()).map_err(|e| js_err(&e))?;
+    let tab = wasm_bindgen_futures::JsFuture::from(tabs_create(blank.into()))
         .await
-        .map(|_| ())
-        .map_err(|e| js_err(&e))
+        .map_err(|e| js_err(&e))?;
+    let id = Reflect::get(&tab, &"id".into())
+        .ok()
+        .and_then(|value| value.as_f64())
+        .ok_or("Opened tab has no id.")? as i32;
+    let key = format!("learning_draft:{id}");
+    let result = async {
+        let items = Object::new();
+        Reflect::set(&items, &key.as_str().into(), &draft).map_err(|e| js_err(&e))?;
+        wasm_bindgen_futures::JsFuture::from(session_set(items.into()))
+            .await
+            .map_err(|e| js_err(&e))?;
+        let destination = Object::new();
+        Reflect::set(&destination, &"url".into(), &url.into()).map_err(|e| js_err(&e))?;
+        Reflect::set(&destination, &"active".into(), &true.into()).map_err(|e| js_err(&e))?;
+        wasm_bindgen_futures::JsFuture::from(tabs_update(id, destination.into()))
+            .await
+            .map(|_| ())
+            .map_err(|e| js_err(&e))
+    }
+    .await;
+    if result.is_err() {
+        let _ = wasm_bindgen_futures::JsFuture::from(session_remove(&key)).await;
+        let _ = wasm_bindgen_futures::JsFuture::from(tabs_remove(id)).await;
+    }
+    result
 }
 
 /// Opens `url` in a background tab, waits for it to finish loading, reads its
@@ -170,6 +203,12 @@ pub async fn run_focus_page_learning_in_background(
     Reflect::set(&message, &"dateOverride".into(), &date_override.into()).map_err(|e| js_err(&e))?;
     Reflect::set(&message, &"summaryApproved".into(), &summary_approved.into()).map_err(|e| js_err(&e))?;
 
+    send_worker_message(message).await.map(|_| ())
+}
+
+pub async fn clear_history_in_background() -> Result<(), String> {
+    let message = Object::new();
+    Reflect::set(&message, &"type".into(), &"clear_history".into()).map_err(|e| js_err(&e))?;
     send_worker_message(message).await.map(|_| ())
 }
 

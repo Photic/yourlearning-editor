@@ -6,8 +6,6 @@ use dom_smoothie::{Article, Config, Readability};
 
 pub(crate) const YOURLEARNING_URL: &str = "https://yourlearning.ibm.com/add-learning";
 
-const PENDING_ADD_LEARNING_KEY: &str = "PENDING_ADD_LEARNING";
-
 // ── URL routing ───────────────────────────────────────────────────────────────
 
 /// Detects which kind of learning a URL represents and dispatches to the
@@ -321,9 +319,7 @@ pub(crate) fn build_description_analytics(text: &str, warning: Option<String>) -
 
 // ── Helpers shared with other controllers ─────────────────────────────────────
 
-/// Hands the prefill payload to the content script (via a well-known
-/// `chrome.storage.local` key it reads on load), opens the YourLearning tab,
-/// and records the entry — with its analytics — in history.
+/// Opens a tab with its own draft and records it in local history.
 pub(crate) async fn finish_add_learning(
     url: &str,
     title: &str,
@@ -340,17 +336,16 @@ pub(crate) async fn finish_add_learning(
         "today": today,
         "hours": hours,
         "minutes": minutes,
-    })
-    .to_string();
+        "isVideo": matches!(web_source(url), Some(Source::YouTube | Source::Vimeo)),
+    });
+    let draft = serde::Serialize::serialize(&payload, &serde_wasm_bindgen::Serializer::json_compatible())
+        .map_err(|e| e.to_string())?;
 
-    storage::set_setting(PENDING_ADD_LEARNING_KEY, &payload).await?;
-
-    browser::open_tab(YOURLEARNING_URL)
+    browser::open_prefilled_tab(YOURLEARNING_URL, draft)
         .await
-        .map_err(|e| format!("Failed to open browser: {e}"))?;
+        .map_err(|e| format!("Could not open a YourLearning draft: {e}"))?;
 
-    // Record in history (best-effort — don't fail the whole flow if this errors).
-    let _ = storage::add_history(url, title, hours, minutes, today, analytics).await;
-
-    Ok(())
+    storage::add_history(url, title, hours, minutes, today, analytics)
+        .await
+        .map_err(|e| format!("YourLearning draft opened, but local history could not be saved: {e}"))
 }

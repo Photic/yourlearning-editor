@@ -338,7 +338,7 @@
         summaryApproved,
       });
 
-      if (response?.ok) renderResult("Added to YourLearning", false);
+      if (response?.ok) renderResult("Draft opened. Review and submit in YourLearning.", false);
       else renderResult(response?.message || "Could not add this page.", true);
     } catch (e) {
       // The worker was torn down, or the extension was reloaded underneath us.

@@ -2131,6 +2131,7 @@ dependencies = [
  "dioxus",
  "dioxus-logger",
  "dom_smoothie",
+ "futures-util",
  "js-sys",
  "serde",
  "serde-wasm-bindgen",
