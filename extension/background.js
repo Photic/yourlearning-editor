@@ -6,19 +6,20 @@
 // as long as there's pending work (a pending fetch, a pending message
 // response), so a task keeps running even if the popup gets closed mid-flight.
 
-import init, {
+import {
+  ready,
   run_add_learning,
   run_focus_page_learning,
   focus_page_needs_consent,
 } from "./background_wasm.js";
 
-const ready = init();
+ready.catch((error) => console.error("[OWLS] Could not load the worker:", error));
 
 chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
   if (message?.type === "add_learning") {
     (async () => {
-      await ready;
       try {
+        await ready;
         await run_add_learning(message.url, message.dateOverride, message.useAiSummary);
         sendResponse({ ok: true });
       } catch (error) {
@@ -31,8 +32,8 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
 
   if (message?.type === "add_focus_page_learning") {
     (async () => {
-      await ready;
       try {
+        await ready;
         await run_focus_page_learning(message.dateOverride, message.useAiSummary);
         sendResponse({ ok: true });
       } catch (error) {
@@ -49,8 +50,8 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
   // reimplementing the known-site list in JS.
   if (message?.type === "focus_page_consent_check") {
     (async () => {
-      await ready;
       try {
+        await ready;
         const needsConsent = await focus_page_needs_consent(message.useAiSummary);
         sendResponse({ ok: true, needsConsent });
       } catch (error) {

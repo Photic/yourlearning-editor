@@ -23,7 +23,7 @@ set -euo pipefail
 # build's copy sitting there looking current.
 rm -rf dist target/dx/owls-ui
 
-dx bundle --release
+dx bundle --bin owls-ui --release --locked --debug-symbols false
 
 # dx's generated index.html preloads the module script with `crossorigin`,
 # but the <script type="module"> tag that actually loads it doesn't carry
@@ -43,7 +43,7 @@ mv dist/public/index.html.tmp dist/public/index.html
 # versa) from a previous build.
 rm -rf target/dx/background
 
-dx build --bin background --platform web --release --inject-loading-scripts false
+dx build --bin background --platform web --release --locked --debug-symbols false --inject-loading-scripts false
 
 BG_ASSETS="target/dx/background/release/web/public/assets"
 BG_JS=$(find "$BG_ASSETS" -name 'background-*.js' | head -1)
@@ -54,11 +54,16 @@ if [[ -z "$BG_JS" || -z "$BG_WASM" ]]; then
   exit 1
 fi
 
-# The glue JS hardcodes the hashed wasm filename it was built with; rename
-# both to stable names and patch that one reference so background.js (which
-# is static, checked into extension/) can import them without knowing the hash.
+# Dioxus starts WASM when the glue loads. Export that promise so the worker
+# can wait for the same instance instead of starting a second one.
 cp "$BG_WASM" dist/public/background_bg.wasm
-sed "s#/\\./assets/$(basename "$BG_WASM")#./background_bg.wasm#" "$BG_JS" > dist/public/background_wasm.js
+stem=$(basename "$BG_WASM" .wasm)
+sed -E 's#;([[:alnum:]_$]+\(\{module_or_path:")/\./assets/'"$stem"'\.wasm#;export const ready=\1./background_bg.wasm#' \
+  "$BG_JS" > dist/public/background_wasm.js
+if ! grep -q 'export const ready=' dist/public/background_wasm.js; then
+  echo "Could not locate the Dioxus worker bootstrap. Use dx 0.7.9." >&2
+  exit 1
+fi
 
 cp extension/manifest.json extension/background.js extension/content.js extension/panel.js dist/public/
 cp extension/icon16.png extension/icon32.png extension/icon48.png extension/icon128.png dist/public/

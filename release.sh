@@ -22,8 +22,10 @@ sed -i '' "s/^version = \".*\"/version = \"$VERSION\"/" Cargo.toml
 # extension/manifest.json
 sed -i '' "s/\"version\": \".*\"/\"version\": \"$VERSION\"/" extension/manifest.json
 
+cargo update --workspace --offline
+
 echo "→ Committing version bump"
-git add Cargo.toml extension/manifest.json
+git add Cargo.toml Cargo.lock extension/manifest.json
 git commit -m "chore: bump version to $VERSION"
 
 echo "→ Tagging $TAG"

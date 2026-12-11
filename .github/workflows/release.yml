@@ -28,7 +28,7 @@ jobs:
           workspaces: ". -> target"
 
       - name: Install Dioxus CLI
-        run: cargo install dioxus-cli --locked
+        run: cargo install dioxus-cli --version '=0.7.9' --locked
 
       - name: Build the extension
         run: ./build-extension.sh
