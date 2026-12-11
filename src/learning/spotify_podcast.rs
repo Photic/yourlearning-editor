@@ -1,17 +1,14 @@
-use super::common::{build_description_analytics, finish_add_learning, hf_api_token, split_duration, summarize_with_bart};
+use super::common::{build_description_analytics, embedded_json_string, finish_add_learning, hf_api_token, iso_date, split_duration, summarize_with_bart};
 use crate::http;
 use chrono::{Local, NaiveDate};
 use dioxus_logger::tracing;
 
 // ── URL helpers ───────────────────────────────────────────────────────────────
 
-/// Extracts the bare episode ID from a Spotify episode URL.
-/// Handles both:
-///   https://open.spotify.com/episode/{id}
-///   https://open.spotify.com/episode/{id}?si=...
-fn parse_episode_id(url: &str) -> Option<&str> {
-    let after = url.split("/episode/").nth(1)?;
-    Some(after.split('?').next().unwrap_or(after))
+/// Extracts the bare episode ID from a parsed Spotify URL path.
+fn parse_episode_id(path: &str) -> Option<&str> {
+    let id = path.strip_prefix("/episode/")?.trim_end_matches('/');
+    (!id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric())).then_some(id)
 }
 
 // ── HTTP helpers ──────────────────────────────────────────────────────────────
@@ -114,8 +111,7 @@ async fn fetch_episode_meta(episode_id: &str) -> Option<SpotifyEpisodeMeta> {
     let embed_url = format!("https://open.spotify.com/embed/episode/{episode_id}");
     let page_url = format!("https://open.spotify.com/episode/{episode_id}");
 
-    let embed_html = http_get(&embed_url).await;
-    let page_html = http_get(&page_url).await;
+    let (embed_html, page_html) = futures_util::future::join(http_get(&embed_url), http_get(&page_url)).await;
 
     // ── Parse __NEXT_DATA__ from the embed page ───────────────────────────────
     let (title_from_embed, show_name, duration_ms, release_date) =
@@ -128,10 +124,11 @@ async fn fetch_episode_meta(episode_id: &str) -> Option<SpotifyEpisodeMeta> {
 
     // ── Fall back to Jina for title and/or description when needed ────────────
     // A corrupted title contains "__" (CSS class name leaked from __NEXT_DATA__).
-    let title_looks_bad = |t: &str| t.contains("__") || t.is_empty();
-    let need_jina = description.as_deref().map_or(true, str::is_empty)
-        || title_from_ld.as_deref().map_or(true, title_looks_bad)
-        || title_from_embed.as_deref().map_or(true, title_looks_bad);
+    let usable_title = |t: &String| !t.trim().is_empty() && !t.contains("__");
+    let title_from_ld = title_from_ld.filter(usable_title);
+    let title_from_embed = title_from_embed.filter(usable_title);
+    let need_jina = description.as_deref().is_none_or(|d| d.trim().is_empty())
+        || (title_from_ld.is_none() && title_from_embed.is_none());
 
     let jina = if need_jina {
         tracing::debug!("[Spotify] Falling back to Jina for missing/corrupt metadata…");
@@ -141,30 +138,16 @@ async fn fetch_episode_meta(episode_id: &str) -> Option<SpotifyEpisodeMeta> {
         None
     };
 
-    // Prefer clean scraped title; fall back to Jina title (which already
-    // contains the show name appended as " - Show"), then to embed title.
-    let jina_title_used;
-    let title = if let Some(t) = title_from_ld.filter(|t| !title_looks_bad(t)) {
-        jina_title_used = false;
-        t
-    } else if let Some(t) = jina.as_ref().and_then(|j| j.title.clone()) {
-        jina_title_used = true;
-        t
+    // Jina's title already includes the show name.
+    let (title, using_jina_title) = if let Some(t) = title_from_ld.or(title_from_embed) {
+        (t, false)
     } else {
-        jina_title_used = false;
-        title_from_embed.filter(|t| !title_looks_bad(t)).unwrap_or_default()
+        (jina.as_ref()?.title.clone().filter(usable_title)?, true)
     };
-
-    // When using the Jina title it already contains the show name, so clear
-    // show_name to prevent it being prepended a second time.
-    let show_name = if jina_title_used {
-        String::new()
-    } else {
-        show_name.filter(|s| !title_looks_bad(s)).unwrap_or_default()
-    };
+    let show_name = if using_jina_title { String::new() } else { show_name.filter(usable_title).unwrap_or_default() };
 
     let description = description
-        .filter(|d| !d.is_empty())
+        .filter(|d| !d.trim().is_empty())
         .or_else(|| jina.and_then(|j| j.description))
         .unwrap_or_default();
 
@@ -185,9 +168,9 @@ fn parse_next_data(html: &str) -> (Option<String>, Option<String>, u64, Option<S
         .and_then(|v| v.trim().parse::<u64>().ok())
         .unwrap_or(0);
 
-    let show_name = extract_json_string(html, "subtitle");
-    let title = extract_json_string(html, "name");
-    let date = extract_json_string(html, "isoString");
+    let show_name = embedded_json_string(html, "subtitle");
+    let title = embedded_json_string(html, "name");
+    let date = embedded_json_string(html, "isoString");
 
     (title, show_name, duration_ms, date)
 }
@@ -195,42 +178,23 @@ fn parse_next_data(html: &str) -> (Option<String>, Option<String>, u64, Option<S
 /// Extracts (title, description, datePublished) from the JSON-LD block in the
 /// episode page HTML.
 fn parse_json_ld(html: &str) -> (Option<String>, Option<String>, Option<String>) {
-    let Some(start) = html.find("<script type=\"application/ld+json\">") else {
+    let data = html.split_once("<script type=\"application/ld+json\">")
+        .and_then(|(_, rest)| rest.split_once("</script>"))
+        .and_then(|(json, _)| serde_json::from_str::<serde_json::Value>(json).ok());
+    let Some(data) = data else {
         return (None, None, None);
     };
-    let rest = &html[start + 35..];
-    let Some(end) = rest.find("</script>") else {
-        return (None, None, None);
-    };
-    let json = &rest[..end];
-
-    let title = extract_json_string(json, "name");
-    let description = extract_json_string(json, "description");
-    let date = extract_json_string(json, "datePublished");
-
-    (title, description, date)
-}
-
-/// Naively extracts the string value for a JSON key from raw JSON text.
-/// Handles both `"key":"value"` and `"key": "value"` forms.
-fn extract_json_string(json: &str, key: &str) -> Option<String> {
-    let needle = format!("\"{key}\"");
-    let after = json.split(&needle).nth(1)?;
-    let colon = after.find('"')?;
-    let value_start = colon + 1; // skip the opening quote
-    let value = &after[value_start..];
-    let end = value.find('"')?;
-    let s = value[..end].replace("\\u0026", "&").replace("\\/", "/");
-    if s.is_empty() { None } else { Some(s) }
+    let field = |key: &str| data[key].as_str().map(str::to_string);
+    (field("name"), field("description"), field("datePublished"))
 }
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
 
 /// Truncates a description to 1000 characters at a word boundary and appends `…`.
 fn truncate_description(s: &str) -> String {
-    // char_indices gives us valid UTF-8 boundaries; take up to 1000 chars.
+    // Leave room for the ellipsis.
     let cut = s.char_indices()
-        .nth(1000)
+        .nth(999)
         .map(|(i, _)| i)
         .unwrap_or(s.len());
     let trimmed = s[..cut].trim_end();
@@ -247,8 +211,9 @@ fn truncate_description(s: &str) -> String {
 pub(crate) async fn run_spotify_podcast(url: &str, date_override: &str, use_ai_summary: bool) -> Result<(), String> {
     tracing::debug!("[Spotify] Fetching metadata for {url}");
 
-    let episode_id = parse_episode_id(url)
-        .ok_or_else(|| "Could not extract episode ID from the Spotify URL.".to_string())?;
+    let source = web_sys::Url::new(url).map_err(|_| "Invalid Spotify URL.")?;
+    let path = source.pathname();
+    let episode_id = parse_episode_id(&path).ok_or("Could not extract episode ID from the Spotify URL.")?;
 
     let meta = fetch_episode_meta(episode_id)
         .await
@@ -269,17 +234,12 @@ pub(crate) async fn run_spotify_podcast(url: &str, date_override: &str, use_ai_s
         NaiveDate::parse_from_str(date_override.trim(), "%Y-%m-%d")
             .map(|d| d.format("%Y/%m/%d").to_string())
             .unwrap_or_else(|_| date_override.trim().to_string())
-    } else if !meta.release_date.is_empty() {
-        // ISO 8601 — take the date part only
-        NaiveDate::parse_from_str(&meta.release_date[..10], "%Y-%m-%d")
-            .map(|d| d.format("%Y/%m/%d").to_string())
-            .unwrap_or_else(|_| Local::now().format("%Y/%m/%d").to_string())
     } else {
-        Local::now().format("%Y/%m/%d").to_string()
+        iso_date(&meta.release_date).unwrap_or_else(|| Local::now().format("%Y/%m/%d").to_string())
     };
 
     let mut hf_warning: Option<String> = None;
-    let description = if meta.description.len() > 1000 {
+    let description = if meta.description.chars().count() > 1000 {
         if use_ai_summary && hf_api_token().await.is_some() {
             let summary_result = summarize_with_bart(&meta.description).await;
             tracing::debug!("[Spotify] Summary: {summary_result:?}");
@@ -297,5 +257,19 @@ pub(crate) async fn run_spotify_podcast(url: &str, date_override: &str, use_ai_s
 
     let analytics = build_description_analytics(&meta.description, hf_warning);
 
-    finish_add_learning(url, &title, hours, minutes, &date, &description, analytics).await
+    let url = format!("https://open.spotify.com/episode/{episode_id}");
+    finish_add_learning(&url, &title, hours, minutes, &date, &description, analytics).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_escaped_episode_metadata() {
+        let html = r#"<script type="application/ld+json">{"name":"Elif's \"İstanbul\"","description":"One \u0026 two"}</script>"#;
+        let (title, description, _) = parse_json_ld(html);
+        assert_eq!(title.as_deref(), Some("Elif's \"İstanbul\""));
+        assert_eq!(description.as_deref(), Some("One & two"));
+    }
 }

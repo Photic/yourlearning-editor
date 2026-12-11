@@ -155,7 +155,7 @@ test("summary consent stays with the selected document when focus changes", asyn
   respond = (url, init) => {
     assert.equal(new URL(url).hostname, "router.huggingface.co");
     assert.match(JSON.parse(init.body).inputs, /First page notes/);
-    return Response.json([{ summary_text: "Notes on İstanbul" }]);
+    return Response.json([{ summary_text: `${"a".repeat(181)}é İstanbul` }]);
   };
   assert.equal((await capture(chosen.target, true)).ok, true);
   assert.equal(requests.length, 1);
@@ -241,6 +241,14 @@ test("a failed tab navigation leaves no stale draft", async () => {
   assert.match(result.message, /could not navigate/i);
   assert.equal(session.size, 0);
   assert.equal(history(), undefined);
+});
+
+test("unavailable Spotify metadata does not open a blank draft", async () => {
+  const result = await add("https://open.spotify.com/episode/test123");
+  assert.equal(result.ok, false);
+  assert.match(result.message, /metadata from Spotify/);
+  assert.equal(requests.length, 3);
+  assert.deepEqual(draftsOpened, []);
 });
 
 test("only video sources ask the form to select Video", async () => {

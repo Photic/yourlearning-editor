@@ -1,4 +1,5 @@
-use super::common::{build_description_analytics, finish_add_learning, hf_api_token, split_duration, summarize_with_bart};
+use super::common::{build_description_analytics, finish_add_learning, hf_api_token, iso_date, split_duration, summarize_with_bart};
+use super::rss_podcast::{extract_xml_text, feed_items, parse_duration_str, parse_rfc2822_date};
 use crate::http;
 use chrono::{Local, NaiveDate};
 use dioxus_logger::tracing;
@@ -73,12 +74,14 @@ async fn fetch_episode_jsonld(url: &str) -> Option<(String, u64, String, String)
 
     let json = extract_podcast_episode_jsonld(&html)?;
 
-    let title = json["name"].as_str()?.to_string();
+    let title = json["name"].as_str()?.trim().to_string();
+    if title.is_empty() {
+        return None;
+    }
     let duration_secs = json["duration"].as_str().map(parse_iso8601_duration).unwrap_or(0);
     let pub_date = json["datePublished"]
         .as_str()
-        .and_then(|d| NaiveDate::parse_from_str(d, "%Y-%m-%d").ok())
-        .map(|d| d.format("%Y/%m/%d").to_string())
+        .and_then(iso_date)
         .unwrap_or_default();
     let description = json["description"].as_str().unwrap_or("").to_string();
 
@@ -150,21 +153,10 @@ async fn find_description_in_feed(feed_url: &str, title: &str) -> Option<String>
 
 fn parse_rss_description_by_title(xml: &str, title: &str) -> Option<String> {
     let target = title.trim().to_lowercase();
-    let lower = xml.to_lowercase();
-    let mut pos = 0;
-
-    while let Some(item_start) = lower[pos..].find("<item>").map(|i| pos + i) {
-        let item_end = lower[item_start..].find("</item>").map(|i| item_start + i + 7)?;
-        let item = &xml[item_start..item_end];
-
-        if extract_xml_text(item, "title").is_some_and(|t| t.trim().to_lowercase() == target) {
-            return extract_xml_text(item, "itunes:summary").or_else(|| extract_xml_text(item, "description"));
-        }
-
-        pos = item_end;
-    }
-
-    None
+    let item = feed_items(xml).find(|item| {
+        extract_xml_text(item, "title").is_some_and(|t| t.trim().to_lowercase() == target)
+    })?;
+    extract_xml_text(item, "itunes:summary").or_else(|| extract_xml_text(item, "description"))
 }
 
 /// Looks up a specific episode by its episode ID using the podcast's feed URL.
@@ -189,99 +181,23 @@ async fn lookup_episode_from_feed(feed_url: &str, episode_id: &str) -> Option<(S
 /// Parses an RSS feed XML string and finds the episode whose `<guid>` or any
 /// enclosure URL contains `episode_id`.  Returns (title, duration_secs, pub_date, description).
 fn parse_rss_episode_by_id(xml: &str, episode_id: &str) -> Option<(String, u64, String, String)> {
-    let lower = xml.to_lowercase();
-    let mut pos = 0;
-
-    while let Some(item_start) = lower[pos..].find("<item>").map(|i| pos + i) {
-        let item_end = lower[item_start..]
-            .find("</item>")
-            .map(|i| item_start + i + 7)?;
-        let item = &xml[item_start..item_end];
-        let item_lower = &lower[item_start..item_end];
-
-        if item_lower.contains(episode_id) {
-            let title = extract_xml_text(item, "title").unwrap_or_default();
-            let duration_secs = extract_xml_text(item, "itunes:duration")
-                .as_deref()
-                .map(parse_duration_str)
-                .unwrap_or(0);
-            let pub_date = extract_xml_text(item, "pubDate")
-                .as_deref()
-                .map(parse_rfc2822_date)
-                .unwrap_or_default();
-            let description = extract_xml_text(item, "itunes:summary")
-                .or_else(|| extract_xml_text(item, "description"))
-                .unwrap_or_default();
-            return Some((title, duration_secs, pub_date, description));
-        }
-
-        pos = item_end;
+    if episode_id.is_empty() || !episode_id.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
     }
-
-    None
-}
-
-// ── XML helpers ───────────────────────────────────────────────────────────────
-
-/// Returns the text content of the first `<tag>…</tag>` pair (case-insensitive).
-/// Handles CDATA sections (`<![CDATA[…]]>`).
-fn extract_xml_text(xml: &str, tag: &str) -> Option<String> {
-    let lower = xml.to_lowercase();
-    let open = format!("<{}>", tag.to_lowercase());
-    let close = format!("</{}>", tag.to_lowercase());
-
-    // Also handle <tag attr="…">
-    let tag_start = lower.find(&open).or_else(|| {
-        let prefix = format!("<{} ", tag.to_lowercase());
-        lower.find(&prefix)
-    })?;
-
-    let content_start = xml[tag_start..].find('>')? + tag_start + 1;
-    let content_end = lower[content_start..].find(&close)? + content_start;
-
-    let raw = xml[content_start..content_end].trim();
-
-    // Strip CDATA wrapper if present
-    let text = if raw.starts_with("<![CDATA[") && raw.ends_with("]]>") {
-        raw[9..raw.len() - 3].trim().to_string()
-    } else {
-        decode_xml_entities(raw)
-    };
-
-    if text.is_empty() { None } else { Some(text) }
-}
-
-fn decode_xml_entities(s: &str) -> String {
-    s.replace("&amp;", "&")
-        .replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&quot;", "\"")
-        .replace("&#39;", "'")
-        .replace("&apos;", "'")
-        .replace("&nbsp;", " ")
-}
-
-/// Parses an itunes:duration value.
-/// Accepts "HH:MM:SS", "MM:SS", or plain seconds as a string.
-fn parse_duration_str(s: &str) -> u64 {
-    let parts: Vec<u64> = s
-        .split(':')
-        .filter_map(|p| p.trim().parse::<u64>().ok())
-        .collect();
-    match parts.as_slice() {
-        [h, m, s] => h * 3600 + m * 60 + s,
-        [m, s] => m * 60 + s,
-        [s] => *s,
-        _ => 0,
-    }
-}
-
-/// Parses an RFC 2822 date string (e.g. "Mon, 17 Jun 2024 10:00:00 +0000")
-/// and returns a "YYYY/MM/DD" string.  Falls back to today on parse error.
-fn parse_rfc2822_date(s: &str) -> String {
-    chrono::DateTime::parse_from_rfc2822(s.trim())
-        .map(|dt| dt.format("%Y/%m/%d").to_string())
-        .unwrap_or_else(|_| Local::now().format("%Y/%m/%d").to_string())
+    let item = feed_items(xml).find(|item| item.contains(episode_id))?;
+    let title = extract_xml_text(item, "title")?;
+    let duration_secs = extract_xml_text(item, "itunes:duration")
+        .as_deref()
+        .map(parse_duration_str)
+        .unwrap_or(0);
+    let pub_date = extract_xml_text(item, "pubDate")
+        .as_deref()
+        .map(parse_rfc2822_date)
+        .unwrap_or_default();
+    let description = extract_xml_text(item, "itunes:summary")
+        .or_else(|| extract_xml_text(item, "description"))
+        .unwrap_or_default();
+    Some((title, duration_secs, pub_date, description))
 }
 
 // ── Public handler ────────────────────────────────────────────────────────────
@@ -303,7 +219,10 @@ pub(crate) async fn run_apple_podcast(url: &str, date_override: &str, use_ai_sum
         .await
         .ok_or_else(|| "iTunes API returned no results for this podcast.".to_string())?;
 
-    let show_name = show["collectionName"].as_str().unwrap_or("").to_string();
+    let show_name = show["collectionName"].as_str().unwrap_or("").trim().to_string();
+    if show_name.is_empty() {
+        return Err("iTunes did not return a podcast name.".to_string());
+    }
     let artist = show["artistName"].as_str().unwrap_or("").to_string();
     let feed_url = show["feedUrl"].as_str().unwrap_or("").to_string();
 
@@ -405,4 +324,16 @@ pub(crate) async fn run_apple_podcast(url: &str, date_override: &str, use_ai_sum
     let analytics = build_description_analytics(&show_desc, hf_warning);
 
     finish_add_learning(url, &title, hours, minutes, &date, &description, analytics).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn finds_unicode_episode_in_feed() {
+        let feed = "<channel><title>İstanbul</title><item><title>İzmir</title><guid>1234</guid><description>Hoş geldiniz</description></item></channel>";
+        assert_eq!(parse_rss_description_by_title(feed, "İzmir").as_deref(), Some("Hoş geldiniz"));
+        assert_eq!(parse_rss_episode_by_id(feed, "1234").unwrap().0, "İzmir");
+    }
 }

@@ -15,9 +15,10 @@ async fn fetch_feed(url: &str) -> Result<String, String> {
 
 /// Returns the text content of the first `<tag>…</tag>` or `<ns:tag>…</ns:tag>`
 /// pair (case-insensitive).  Handles CDATA sections.
-fn extract_xml_text(xml: &str, tag: &str) -> Option<String> {
-    let lower = xml.to_lowercase();
-    let tag_lower = tag.to_lowercase();
+pub(super) fn extract_xml_text(xml: &str, tag: &str) -> Option<String> {
+    // Match ASCII tags without shifting byte offsets into the original text.
+    let lower = xml.to_ascii_lowercase();
+    let tag_lower = tag.to_ascii_lowercase();
 
     // Try exact open tag first, then with attributes
     let open_exact = format!("<{tag_lower}>");
@@ -51,22 +52,20 @@ fn decode_xml_entities(s: &str) -> String {
 
 /// Parses an itunes:duration value.
 /// Accepts "HH:MM:SS", "MM:SS", or plain seconds as a string.
-fn parse_duration_str(s: &str) -> u64 {
-    let parts: Vec<u64> = s
-        .split(':')
-        .filter_map(|p| p.trim().parse::<u64>().ok())
-        .collect();
-    match parts.as_slice() {
-        [h, m, s] => h * 3600 + m * 60 + s,
-        [m, s] => m * 60 + s,
-        [s] => *s,
-        _ => 0,
+pub(super) fn parse_duration_str(s: &str) -> u64 {
+    if s.split(':').count() > 3 {
+        return 0;
     }
+    s.split(':')
+        .try_fold(0u64, |total, part| {
+            total.checked_mul(60)?.checked_add(part.trim().parse().ok()?)
+        })
+        .unwrap_or(0)
 }
 
 /// Parses an RFC 2822 date string (e.g. "Mon, 17 Jun 2024 10:00:00 +0000")
 /// and returns a "YYYY/MM/DD" string.  Falls back to today on parse error.
-fn parse_rfc2822_date(s: &str) -> String {
+pub(super) fn parse_rfc2822_date(s: &str) -> String {
     chrono::DateTime::parse_from_rfc2822(s.trim())
         .map(|dt| dt.format("%Y/%m/%d").to_string())
         .unwrap_or_else(|_| Local::now().format("%Y/%m/%d").to_string())
@@ -83,7 +82,7 @@ struct ChannelMeta {
 fn parse_channel_meta(xml: &str) -> ChannelMeta {
     // Scope the search to everything before the first <item> so we don't
     // accidentally pick up episode-level tags with the same name.
-    let lower = xml.to_lowercase();
+    let lower = xml.to_ascii_lowercase();
     let channel_end = lower.find("<item").unwrap_or(xml.len());
     let channel_xml = &xml[..channel_end];
 
@@ -102,13 +101,18 @@ struct EpisodeMeta {
     description: String,
 }
 
-/// Parses the first `<item>` block found in the feed (the latest episode).
-fn parse_latest_episode(xml: &str) -> Option<EpisodeMeta> {
-    let lower = xml.to_lowercase();
-    let item_start = lower.find("<item>")?;
-    let item_end = lower[item_start..].find("</item>").map(|i| item_start + i + 7)?;
-    let item = &xml[item_start..item_end];
+pub(super) fn feed_items(xml: &str) -> impl Iterator<Item = &str> {
+    let lower = xml.to_ascii_lowercase();
+    let mut pos = 0;
+    std::iter::from_fn(move || {
+        let start = pos + lower[pos..].find("<item>")?;
+        pos = start + lower[start..].find("</item>")? + "</item>".len();
+        Some(&xml[start..pos])
+    })
+}
 
+fn parse_latest_episode(xml: &str) -> Option<EpisodeMeta> {
+    let item = feed_items(xml).next()?;
     let title = extract_xml_text(item, "title").unwrap_or_default();
     let duration_secs = extract_xml_text(item, "itunes:duration")
         .as_deref()
@@ -156,9 +160,10 @@ pub(crate) async fn run_rss_podcast(url: &str, date_override: &str, use_ai_summa
         }
         None => {
             tracing::debug!("[RSS] No episodes found — using channel-level metadata only");
-            let title = match (channel.author.as_str(), channel.title.as_str()) {
-                ("", name) => name.to_string(),
-                (a, name) => format!("{a}: {name}"),
+            let title = if channel.author.is_empty() || channel.title.is_empty() {
+                channel.title
+            } else {
+                format!("{}: {}", channel.author, channel.title)
             };
             (title, 0u64, String::new(), String::new())
         }
@@ -193,4 +198,25 @@ pub(crate) async fn run_rss_podcast(url: &str, date_override: &str, use_ai_summa
     let analytics = build_description_analytics(&text_for_summary, hf_warning);
 
     finish_add_learning(url, &title, hours, minutes, &date, &description, analytics).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn keeps_unicode_in_feed_titles_and_items() {
+        let xml = "<channel><title>İstanbul</title><ITEM><title>İzmir</title><description><![CDATA[Maşallah & hoş geldiniz]]></description></ITEM></channel>";
+        assert_eq!(parse_channel_meta(xml).title, "İstanbul");
+        let episode = parse_latest_episode(xml).unwrap();
+        assert_eq!(episode.title, "İzmir");
+        assert_eq!(episode.description, "Maşallah & hoş geldiniz");
+    }
+
+    #[test]
+    fn rejects_invalid_or_overflowing_durations() {
+        assert_eq!(parse_duration_str("1:02:03"), 3723);
+        assert_eq!(parse_duration_str("1:bad:03"), 0);
+        assert_eq!(parse_duration_str("18446744073709551615:00"), 0);
+    }
 }

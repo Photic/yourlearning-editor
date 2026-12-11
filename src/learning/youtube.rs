@@ -1,4 +1,4 @@
-use super::common::{compute_lix, finish_add_learning, lix_label, split_duration, summarize_with_bart, transcript_stats};
+use super::common::{compute_lix, embedded_json_string, finish_add_learning, iso_date, lix_label, split_duration, summarize_with_bart, transcript_stats};
 use crate::{http, storage};
 use chrono::{Local, NaiveDate};
 use dioxus_logger::tracing;
@@ -31,7 +31,8 @@ async fn fetch_video_meta(url: &str) -> Result<VideoMeta, String> {
 
     let details = &json_obj["videoDetails"];
 
-    let title = details["title"].as_str().unwrap_or("").to_string();
+    let title = details["title"].as_str().map(str::trim).filter(|title| !title.is_empty())
+        .ok_or("YouTube did not return a video title. The video may be unavailable.")?.to_string();
     let author = details["author"].as_str().unwrap_or("").to_string();
     let duration_secs = details["lengthSeconds"]
         .as_str()
@@ -43,36 +44,14 @@ async fn fetch_video_meta(url: &str) -> Result<VideoMeta, String> {
     // the leading "YYYY-MM-DD" portion and reformat to "YYYY/MM/DD".
     let publish_date = json_obj["microformat"]["playerMicroformatRenderer"]["publishDate"]
         .as_str()
-        .and_then(|s| NaiveDate::parse_from_str(&s[..s.len().min(10)], "%Y-%m-%d").ok())
-        .map(|d| d.format("%Y/%m/%d").to_string());
+        .and_then(iso_date);
 
     Ok(VideoMeta { title, author, duration_secs, publish_date })
 }
 
-/// Locates `ytInitialPlayerResponse = {...}` in the page HTML and parses the
-/// JSON object using a brace counter (avoids pulling in a full HTML parser).
 fn extract_player_response(html: &str) -> Option<serde_json::Value> {
-    let marker = "ytInitialPlayerResponse = ";
-    let start = html.find(marker)? + marker.len();
-    let slice = &html[start..];
-
-    let mut depth = 0usize;
-    let mut end = 0usize;
-    for (i, ch) in slice.char_indices() {
-        match ch {
-            '{' => depth += 1,
-            '}' => {
-                depth -= 1;
-                if depth == 0 {
-                    end = i + 1;
-                    break;
-                }
-            }
-            _ => {}
-        }
-    }
-
-    serde_json::from_str(&slice[..end]).ok()
+    let (_, rest) = html.split_once("ytInitialPlayerResponse =")?;
+    serde_json::Deserializer::from_str(rest).into_iter().next()?.ok()
 }
 
 // ── Field processing ──────────────────────────────────────────────────────────
@@ -88,16 +67,13 @@ fn format_title(author: &str, title: &str) -> String {
 /// Extracts the YouTube video ID from either format:
 /// - `https://www.youtube.com/watch?v=VIDEO_ID`
 /// - `https://youtu.be/VIDEO_ID`
-fn extract_video_id(url: &str) -> Option<String> {
-    if let Some(rest) = url.split("v=").nth(1) {
-        // Standard watch URL: take everything up to the next '&'
-        return Some(rest.split('&').next()?.to_string());
-    }
-    if let Some(rest) = url.split("youtu.be/").nth(1) {
-        // Short URL: video ID is the path segment before any '?' or '&'
-        return Some(rest.split(|c| c == '?' || c == '&').next()?.to_string());
-    }
-    None
+fn video_id(url: &web_sys::Url) -> Option<String> {
+    let id = if url.hostname().trim_end_matches('.') == "youtu.be" {
+        url.pathname().strip_prefix('/')?.to_string()
+    } else {
+        url.search_params().get("v")?
+    };
+    (!id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')).then_some(id)
 }
 
 /// Fetches captions by replicating yt-dlp's approach:
@@ -110,19 +86,11 @@ fn extract_video_id(url: &str) -> Option<String> {
 /// in browser `fetch()` and are silently dropped by the browser — this flow
 /// impersonated a native yt-dlp-style client via those headers, so caption
 /// fetching may be less reliable here than it was from the native app.
-async fn fetch_captions(video_url: &str) -> Option<String> {
-    let video_id = extract_video_id(video_url)?;
-
+async fn fetch_captions(video_url: &str, video_id: &str) -> Option<String> {
     // Step 1: fetch watch page to get visitorData + API key
-    let watch_url = format!("{video_url}&bpctr=9999999999&has_verified=1");
-    let html = http::get(&watch_url, &[("Cookie", "PREF=hl=en&tz=UTC; SOCS=CAI")], 30_000)
-        .await
-        .ok()?;
-
-    let visitor_data = extract_json_string(&html, "VISITOR_DATA").unwrap_or_default();
-    let api_key = extract_json_string(&html, "INNERTUBE_API_KEY").unwrap_or_default();
-    tracing::debug!("[CC] visitor_data: {}...", &visitor_data[..visitor_data.len().min(30)]);
-    tracing::debug!("[CC] api_key: {}...", &api_key[..api_key.len().min(20)]);
+    let html = http::get(video_url, &[], 25_000).await.ok()?;
+    let visitor_data = embedded_json_string(&html, "VISITOR_DATA").unwrap_or_default();
+    let api_key = embedded_json_string(&html, "INNERTUBE_API_KEY")?;
 
     // Step 2: call the internal player API as Android VR — this client returns
     // a timedtext baseUrl whose `ei` token is accepted by YouTube's CDN.
@@ -154,7 +122,7 @@ async fn fetch_captions(video_url: &str) -> Option<String> {
         "racyCheckOk": true,
     });
 
-    let player_raw = http::post_json(
+    let (status, player_raw) = http::post_json(
         &player_url,
         &[
             ("X-Youtube-Client-Name", "28"),
@@ -163,12 +131,13 @@ async fn fetch_captions(video_url: &str) -> Option<String> {
             ("Cookie", "PREF=hl=en&tz=UTC; SOCS=CAI"),
         ],
         &player_body,
-        30_000,
+        25_000,
     )
     .await
     .ok()?;
-
-    tracing::debug!("[CC] player API response ({} bytes): {:.300}", player_raw.len(), player_raw);
+    if !(200..300).contains(&status) {
+        return None;
+    }
 
     let player_resp: serde_json::Value = serde_json::from_str(&player_raw).ok()?;
 
@@ -183,26 +152,8 @@ async fn fetch_captions(video_url: &str) -> Option<String> {
         .as_str()?
         .to_string();
 
-    tracing::debug!("[CC] Fetching: {}", &base_url[..base_url.len().min(80)]);
-
-    let xml = http::get(&base_url, &[], 30_000).await.ok()?;
-
-    tracing::debug!("[CC] Response: {} bytes", xml.len());
-    if xml.is_empty() {
-        return None;
-    }
-
-    tracing::debug!("[CC] XML preview: {}", &xml[..xml.len().min(500)]);
+    let xml = http::get(&base_url, &[], 25_000).await.ok()?;
     parse_xml_transcript(&xml)
-}
-
-/// Extracts a JSON string value from an HTML page given its key.
-/// Handles  "KEY":"value"  patterns embedded in inline JavaScript.
-fn extract_json_string(html: &str, key: &str) -> Option<String> {
-    let needle = format!("\"{key}\":\"");
-    let start = html.find(&needle)? + needle.len();
-    let end = html[start..].find('"')? + start;
-    Some(html[start..end].to_string())
 }
 
 /// Parses the timedtext format="3" XML returned by the YouTube player API.
@@ -305,22 +256,21 @@ pub(crate) async fn run_youtube_learning(
     date_override: &str,
     use_ai_summary: bool,
 ) -> Result<(), String> {
-    // Strip extra query params after the video ID (e.g. &t=235s).
-    let url = url.splitn(2, '&').next().unwrap_or(url);
+    let source = web_sys::Url::new(url).map_err(|_| "Invalid YouTube URL.")?;
+    let id = video_id(&source).ok_or("Could not find the video ID in this YouTube URL.")?;
+    let url = format!("https://www.youtube.com/watch?v={id}");
 
     // ── Fetch metadata ───────────────────────────────────────────────────────
-    let meta = fetch_video_meta(url).await?;
+    let meta = fetch_video_meta(&url).await?;
     let title = format_title(&meta.author, &meta.title);
     let (hours, minutes) = split_duration(meta.duration_secs);
 
     // ── Fetch captions and summarise ─────────────────────────────────────────
     let (description, analytics) = if use_ai_summary {
-        let transcript = fetch_captions(url).await;
+        let transcript = fetch_captions(&url, &id).await;
         match transcript {
             Some(text) => {
-                tracing::debug!("[CC] Transcript ({} chars):\n{text}\n", text.len());
                 let summary_result = summarize_with_bart(&text).await;
-                tracing::debug!("[CC] Summary: {summary_result:?}");
 
                 let lix = compute_lix(&text);
                 let (words, read_mins) = transcript_stats(&text);
@@ -359,5 +309,17 @@ pub(crate) async fn run_youtube_learning(
             .unwrap_or_else(|| Local::now().format("%Y/%m/%d").to_string())
     };
 
-    finish_add_learning(url, &title, hours, minutes, &today, &description, analytics).await
+    finish_add_learning(&url, &title, hours, minutes, &today, &description, analytics).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_json_with_braces_in_its_metadata() {
+        let html = r#"ytInitialPlayerResponse = {"videoDetails":{"title":"Learn } + { and \"quotes\""}};"#;
+        assert_eq!(extract_player_response(html).unwrap()["videoDetails"]["title"], "Learn } + { and \"quotes\"");
+        assert!(extract_player_response("ytInitialPlayerResponse = }; ").is_none());
+    }
 }

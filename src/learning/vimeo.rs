@@ -1,4 +1,4 @@
-use super::common::{build_description_analytics, finish_add_learning, hf_api_token, split_duration, summarize_with_bart};
+use super::common::{build_description_analytics, finish_add_learning, hf_api_token, iso_date, split_duration, summarize_with_bart};
 use crate::http;
 use chrono::{Local, NaiveDate};
 use dioxus_logger::tracing;
@@ -19,10 +19,10 @@ struct VimeoMeta {
 /// oEmbed endpoint: `https://vimeo.com/api/oembed.json?url=<encoded_url>`
 /// This is unauthenticated and always public.
 async fn fetch_oembed(url: &str) -> Option<VimeoMeta> {
-    let encoded = url.replace('&', "%26");
-    let oembed_url = format!("https://vimeo.com/api/oembed.json?url={encoded}");
+    let oembed_url = web_sys::Url::new("https://vimeo.com/api/oembed.json").ok()?;
+    oembed_url.search_params().set("url", url);
 
-    let text = http::get(&oembed_url, &[("User-Agent", "Mozilla/5.0 (compatible; yourlearning-editor)")], 15_000)
+    let text = http::get(&oembed_url.href(), &[("User-Agent", "Mozilla/5.0 (compatible; yourlearning-editor)")], 15_000)
         .await
         .ok()?;
     let json: serde_json::Value = serde_json::from_str(&text).ok()?;
@@ -36,7 +36,7 @@ async fn fetch_oembed(url: &str) -> Option<VimeoMeta> {
     let upload_date = json["upload_date"].as_str().unwrap_or("").to_string();
     let description = json["description"].as_str().unwrap_or("").to_string();
 
-    if title.is_empty() && duration_secs == 0 {
+    if title.trim().is_empty() {
         return None;
     }
 
@@ -71,14 +71,8 @@ pub(crate) async fn run_vimeo(url: &str, date_override: &str, use_ai_summary: bo
         NaiveDate::parse_from_str(date_override.trim(), "%Y-%m-%d")
             .map(|d| d.format("%Y/%m/%d").to_string())
             .unwrap_or_else(|_| date_override.trim().to_string())
-    } else if !meta.upload_date.is_empty() {
-        // oEmbed returns "YYYY-MM-DD HH:MM:SS" or "YYYY-MM-DD"
-        let date_part = &meta.upload_date[..10.min(meta.upload_date.len())];
-        NaiveDate::parse_from_str(date_part, "%Y-%m-%d")
-            .map(|d| d.format("%Y/%m/%d").to_string())
-            .unwrap_or_else(|_| Local::now().format("%Y/%m/%d").to_string())
     } else {
-        Local::now().format("%Y/%m/%d").to_string()
+        iso_date(&meta.upload_date).unwrap_or_else(|| Local::now().format("%Y/%m/%d").to_string())
     };
 
     // Optionally summarise the description

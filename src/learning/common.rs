@@ -1,5 +1,4 @@
 use super::{apple_podcast, article, rss_podcast, spotify_podcast, vimeo, youtube};
-use crate::browser::sleep;
 use crate::{browser, http, storage};
 use dioxus_logger::tracing;
 use dom_smoothie::{Article, Config, Readability};
@@ -100,28 +99,6 @@ mod source_tests {
 
 // ── HF Inference API (bart-large-cnn) ────────────────────────────────────────
 
-/// POSTs to `url` once and gives up on the first transport failure. The
-/// summary is a nice-to-have on an entry that gets created either way, so a
-/// slow or unreachable HF is worth reporting straight away rather than
-/// retrying while the user sits waiting on it.
-async fn post_json_once(
-    url: &str,
-    headers: &[(&str, &str)],
-    body: &serde_json::Value,
-    timeout_ms: u32,
-) -> Result<String, String> {
-    http::post_json(url, headers, body, timeout_ms).await.map_err(|e| {
-        tracing::debug!("[HF] Request failed: {e}");
-        // Phrased for the history entry this ends up attached to: the entry
-        // itself was created, and only the description is missing — say so,
-        // rather than leaving the reader to wonder what survived.
-        format!(
-            "AI summary skipped — HuggingFace didn't respond within {}s. The entry was saved without a description.",
-            timeout_ms / 1_000
-        )
-    })
-}
-
 /// Returns the HuggingFace API token stored in extension settings.
 pub(crate) async fn hf_api_token() -> Option<String> {
     storage::get_setting("HF_API_TOKEN")
@@ -138,12 +115,7 @@ pub(crate) async fn hf_api_token() -> Option<String> {
 /// - `Ok(None)`       — no HF token configured, summary skipped.
 /// - `Ok(Some(text))` — summary produced successfully.
 /// - `Err(msg)`       — token present but the request failed (network error,
-///                      timeout, unexpected response).  `msg` is a short
-///                      human-readable description suitable for display.
-///
-/// Handles the HF cold-start case: if the model is still loading the API
-/// returns `{"error":"Loading…","estimated_time":<secs>}`.  We honour that
-/// delay and retry once with `wait_for_model: true`.
+///                      timeout, unexpected response). `msg` is for display.
 pub(crate) async fn summarize_with_bart(text: &str) -> Result<Option<String>, String> {
     let token = match hf_api_token().await {
         Some(t) => t,
@@ -157,55 +129,67 @@ pub(crate) async fn summarize_with_bart(text: &str) -> Result<Option<String>, St
     let input: String = text.chars().take(3000).collect();
     let auth_header = format!("Bearer {token}");
 
-    // First attempt — fast path (model already warm).
-    let raw = post_json_once(
-        "https://router.huggingface.co/hf-inference/models/facebook/bart-large-cnn",
-        &[("Authorization", auth_header.as_str())],
-        &serde_json::json!({ "inputs": input }),
-        15_000,
-    )
-    .await?;
-
-    tracing::debug!("[HF] Response: {}", &raw[..raw.len().min(200)]);
-
-    let value: serde_json::Value =
-        serde_json::from_str(&raw).map_err(|e| format!("HF returned unexpected response: {e}"))?;
-
-    // Model still loading? Wait the suggested delay then retry with
-    // wait_for_model so the server blocks until it's ready.
-    if value.get("error").is_some() {
-        let wait_secs = value["estimated_time"].as_f64().unwrap_or(20.0);
-        tracing::debug!("[HF] Model loading — waiting {wait_secs:.0}s then retrying…");
-        sleep((wait_secs.min(60.0) * 1000.0) as i32).await;
-
-        let raw2 = post_json_once(
-            "https://router.huggingface.co/hf-inference/models/facebook/bart-large-cnn",
-            &[
-                ("Authorization", auth_header.as_str()),
-                ("X-Wait-For-Model", "true"),
-            ],
-            &serde_json::json!({ "inputs": input }),
-            60_000,
+    let url = "https://router.huggingface.co/hf-inference/models/facebook/bart-large-cnn";
+    let body = serde_json::json!({ "inputs": input });
+    let request_error = |e| format!("AI summary skipped — Hugging Face request failed: {e}");
+    let (status, raw) = http::post_json(url, &[("Authorization", &auth_header)], &body, 15_000)
+        .await
+        .map_err(request_error)?;
+    if let Some(delay) = summary_retry_delay(status, &raw) {
+        browser::sleep(delay).await;
+        let (status, raw) = http::post_json(
+            url,
+            &[("Authorization", &auth_header), ("X-Wait-For-Model", "true")],
+            &body,
+            20_000,
         )
-        .await?;
+        .await
+        .map_err(request_error)?;
+        return parse_summary(status, &raw).map(Some);
+    }
+    parse_summary(status, &raw).map(Some)
+}
 
-        tracing::debug!("[HF] Retry response: {}", &raw2[..raw2.len().min(200)]);
+fn summary_retry_delay(status: u16, raw: &str) -> Option<i32> {
+    if status != 503 {
+        return None;
+    }
+    let response: serde_json::Value = serde_json::from_str(raw).ok()?;
+    let seconds = response.get("estimated_time")?.as_f64()?;
+    Some((seconds.clamp(0.0, 10.0) * 1000.0) as i32)
+}
 
-        let value2: serde_json::Value = serde_json::from_str(&raw2)
-            .map_err(|e| format!("HF retry returned unexpected response: {e}"))?;
-        return Ok(value2
-            .get(0)
-            .and_then(|v| v.get("summary_text"))
-            .and_then(|v| v.as_str())
-            .map(|s| s.trim().to_string()));
+fn parse_summary(status: u16, raw: &str) -> Result<String, String> {
+    if !(200..300).contains(&status) {
+        return Err(format!("AI summary skipped — Hugging Face returned HTTP {status}."));
+    }
+    let summary: serde_json::Value = serde_json::from_str(raw).unwrap_or_default();
+    summary[0]["summary_text"]
+        .as_str()
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .map(str::to_string)
+        .ok_or_else(|| "AI summary skipped — Hugging Face did not return a summary.".to_string())
+}
+
+#[cfg(test)]
+mod summary_tests {
+    use super::{parse_summary, summary_retry_delay};
+
+    #[test]
+    fn reads_unicode_summary_and_reports_failed_responses() {
+        let summary = format!("{}é", "a".repeat(181));
+        let raw = serde_json::json!([{ "summary_text": summary }]).to_string();
+        assert_eq!(parse_summary(200, &raw).unwrap(), summary);
+        assert!(parse_summary(401, "{}").unwrap_err().contains("401"));
+        assert!(parse_summary(200, "[]").is_err());
     }
 
-    // Successful response: [{"summary_text": "..."}]
-    Ok(value
-        .get(0)
-        .and_then(|v| v.get("summary_text"))
-        .and_then(|v| v.as_str())
-        .map(|s| s.trim().to_string()))
+    #[test]
+    fn only_retries_a_reported_cold_start() {
+        assert_eq!(summary_retry_delay(401, r#"{"error":"Invalid token"}"#), None);
+        assert_eq!(summary_retry_delay(503, r#"{"error":"Loading","estimated_time":30}"#), Some(10_000));
+    }
 }
 
 // ── Transcript analytics ──────────────────────────────────────────────────────
@@ -260,6 +244,32 @@ pub(crate) fn lix_label(lix: f64) -> &'static str {
 
 pub(crate) fn split_duration(secs: u64) -> (u64, u64) {
     (secs / 3600, (secs % 3600) / 60)
+}
+
+pub(crate) fn iso_date(value: &str) -> Option<String> {
+    let date = chrono::NaiveDate::parse_from_str(value.get(..10)?, "%Y-%m-%d").ok()?;
+    Some(date.format("%Y/%m/%d").to_string())
+}
+
+// Some sources embed their JSON inside larger HTML or JavaScript documents.
+pub(crate) fn embedded_json_string(text: &str, key: &str) -> Option<String> {
+    let field = format!("\"{key}\"");
+    text.match_indices(&field).find_map(|(start, _)| {
+        let value = text[start + field.len()..].trim_start().strip_prefix(':')?;
+        serde_json::Deserializer::from_str(value).into_iter::<String>().next()?.ok()
+    })
+}
+
+#[cfg(test)]
+mod metadata_tests {
+    use super::*;
+
+    #[test]
+    fn handles_short_and_non_ascii_dates() {
+        assert_eq!(iso_date("2026-07-10T18:29:00Z").as_deref(), Some("2026/07/10"));
+        assert_eq!(iso_date("2026"), None);
+        assert_eq!(iso_date("2026-07-éé"), None);
+    }
 }
 
 // ── Article extraction ────────────────────────────────────────────────────────
@@ -329,6 +339,10 @@ pub(crate) async fn finish_add_learning(
     description: &str,
     analytics: Option<storage::AnalyticsInfo>,
 ) -> Result<(), String> {
+    let title = title.trim();
+    if title.is_empty() {
+        return Err("Could not find a title for this source. Check the URL and try again.".to_string());
+    }
     let payload = serde_json::json!({
         "title": title,
         "url": url,
