@@ -6,8 +6,7 @@
 // same way the popup's "Add Page Learning" does.
 //
 // The popup button stays as it is — this is a second entry point to the same
-// background handler, not a replacement, so both paths hit the identical
-// `add_focus_page_learning` message and the identical consent rules.
+// background handler. Both entry points lock in a page before asking for AI consent.
 //
 // Nothing here reads the page. The rail only draws itself and sends a message;
 // the DOM capture still happens in the background worker via
@@ -268,7 +267,7 @@
   function renderConsent(onConfirm) {
     clearCollapseTimer();
     awaitingConsent = true;
-    // Back to neutral: the amber "busy" rail from the consent check is done.
+    // Back to neutral after the target lookup.
     rail.className = "rail";
     pinOpen(true);
     card.replaceChildren(
@@ -276,10 +275,10 @@
         el(
           "span",
           { class: "consent" },
-          "This page's text will be sent to a third-party service (Hugging Face, to summarize it). Extracting the readable text happens locally, in the extension.",
+          "Send text from this page or its source to Hugging Face to summarize it?",
         ),
         el("div", { class: "consent-actions" }, [
-          el("button", { type: "button", onclick: onConfirm }, "Yes, send it"),
+          el("button", { type: "button", onclick: (event) => { if (event.isTrusted) onConfirm(); } }, "Yes, send it"),
           el("button", { type: "button", class: "secondary", onclick: renderIdle }, "Cancel"),
         ]),
       ]),
@@ -302,13 +301,11 @@
 
   // ── Actions ────────────────────────────────────────────────────────────────
 
-  async function onAddClick() {
+  async function onAddClick(event) {
+    if (!event.isTrusted) return;
     renderBusy("Checking…");
 
-    // `USE_AI_SUMMARY` is the same key the popup's checkbox writes, so the rail
-    // follows whatever was last chosen there. Unset means off: the popup
-    // defaults it to "has a token", but the rail has no way to prompt for one,
-    // so the quiet path is the safe one.
+    // Follow the popup's stored opt-in; unset means off.
     let useAiSummary = false;
     try {
       const stored = await chrome.storage.local.get("USE_AI_SUMMARY");
@@ -317,31 +314,17 @@
       console.debug("[OWLS] Could not read USE_AI_SUMMARY, assuming off:", e);
     }
 
-    if (useAiSummary) {
-      // Whether this site is exempt from the prompt is decided by
-      // `is_known_learning_url` in Rust — asking the worker keeps that list in
-      // one place instead of duplicating it here in JS.
-      let needsConsent = true;
-      try {
-        const response = await chrome.runtime.sendMessage({
-          type: "focus_page_consent_check",
-          useAiSummary: true,
-        });
-        needsConsent = response?.ok ? response.needsConsent === true : true;
-      } catch (e) {
-        console.debug("[OWLS] Consent check failed, asking anyway:", e);
-      }
-
-      if (needsConsent) {
-        renderConsent(() => void run(true));
-        return;
-      }
+    try {
+      const response = await chrome.runtime.sendMessage({ type: "get_focus_page_target" });
+      if (!response?.ok) throw new Error(response?.message || "Could not find this page.");
+      if (useAiSummary) renderConsent(() => void run(response.target, true));
+      else void run(response.target, false);
+    } catch (e) {
+      renderResult(String(e?.message || e), true);
     }
-
-    void run(useAiSummary);
   }
 
-  async function run(useAiSummary) {
+  async function run(target, summaryApproved) {
     renderBusy("Reading page…");
 
     try {
@@ -350,8 +333,9 @@
       // default the popup submits when its field is untouched.
       const response = await chrome.runtime.sendMessage({
         type: "add_focus_page_learning",
+        target,
         dateOverride: "",
-        useAiSummary,
+        summaryApproved,
       });
 
       if (response?.ok) renderResult("Added to YourLearning", false);

@@ -258,7 +258,7 @@ fn AddLearningTab(active_tab: Signal<Tab>) -> Element {
         has_hf_token.set(has_token);
 
         let use_ai = storage::get_setting("USE_AI_SUMMARY").await.ok().flatten();
-        use_ai_summary.set(use_ai.map(|v| v == "true").unwrap_or(has_token));
+        use_ai_summary.set(has_token && use_ai.as_deref() == Some("true"));
 
         refresh_last_entry().await;
     });
@@ -288,18 +288,10 @@ fn AddLearningTab(active_tab: Signal<Tab>) -> Element {
         is_running.set(false);
     };
 
-    // Reads the browser's currently active tab and interprets it as a
-    // learning entry — the alternative to pasting a URL above. Callable from
-    // multiple onclick handlers below (the button itself, and the AI-consent
-    // confirmation's "Send" action) since it only closes over `Copy` signals.
-    let run_focus_page = move || async move {
+    let run_focus_page = move |target: crate::browser::FocusPageTarget, date: String, approved: bool| async move {
         is_running.set(true);
 
-        let result = crate::browser::run_focus_page_learning_in_background(
-            date_override.read().trim(),
-            *use_ai_summary.read(),
-        )
-        .await;
+        let result = crate::browser::run_focus_page_learning_in_background(&target, &date, approved).await;
 
         match result {
             Ok(_) => toast_entry_warning(refresh_last_entry().await),
@@ -382,34 +374,30 @@ fn AddLearningTab(active_tab: Signal<Tab>) -> Element {
                 r#type: "button",
                 disabled: *is_running.read(),
                 onclick: move |_| {
+                    let wants_summary = *use_ai_summary.read();
+                    let date = date_override.read().trim().to_string();
+                    is_running.set(true);
                     spawn(async move {
-                        // The readable text is extracted locally, so the only thing
-                        // that can leave this machine is what the AI summary sends to
-                        // Hugging Face — and the prompt below tracks that send. With
-                        // the summary off, the page's content never goes anywhere and
-                        // there is nothing to warn about. Sites we already recognize
-                        // skip the prompt too: public publishers, plus the
-                        // YouTube/Spotify-style paths that pull their metadata from an
-                        // API and never touch the DOM.
-                        let wants_summary = *use_ai_summary.read();
-                        let is_known_site = crate::browser::active_tab()
-                            .await
-                            .map(|(_, url)| crate::learning::is_known_learning_url(&url))
-                            .unwrap_or(false);
-
-                        if wants_summary && !is_known_site {
-                            show_confirm_toast(
-                                toast,
-                                ToastKind::Warning,
-                                "This page's text will be sent to a third-party service (Hugging Face, to summarize it). Extracting the readable text happens locally, in the extension.",
-                                "Yes, send it",
-                                false,
-                                Callback::new(move |_| {
-                                    spawn(run_focus_page());
-                                }),
-                            );
-                        } else {
-                            spawn(run_focus_page());
+                        match crate::browser::focus_page_target().await {
+                            Ok(target) if wants_summary => {
+                                is_running.set(false);
+                                let host = web_sys::Url::new(&target.url).map(|url| url.hostname()).unwrap_or_default();
+                                show_confirm_toast(
+                                    toast,
+                                    ToastKind::Warning,
+                                    format!("Send text from {host} to Hugging Face to summarize it?"),
+                                    "Yes, send it",
+                                    false,
+                                    Callback::new(move |_| {
+                                        spawn(run_focus_page(target.clone(), date.clone(), true));
+                                    }),
+                                );
+                            }
+                            Ok(target) => run_focus_page(target, date, false).await,
+                            Err(error) => {
+                                is_running.set(false);
+                                show_info_toast(toast, ToastKind::Error, error);
+                            }
                         }
                     });
                 },

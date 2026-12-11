@@ -1,6 +1,6 @@
 use super::common::{
-    compute_lix, extract_article, finish_add_learning, hf_api_token, is_self_fetching_media_url, lix_label,
-    summarize_with_bart, transcript_stats, ArticleDoc,
+    compute_lix, extract_article, finish_add_learning, hf_api_token, lix_label,
+    summarize_with_bart, transcript_stats, web_source, ArticleDoc, Source,
 };
 use crate::{browser, http, storage};
 use chrono::{Local, NaiveDate};
@@ -43,20 +43,6 @@ fn article_from_rendered_text(page: &browser::PageDom, url: &str, reason: &str) 
     ))
 }
 
-/// True for browser/extension-internal pages that `chrome.scripting` can
-/// never inject into (chrome://, extension pages, the Web Store, etc.) —
-/// checked up front so the failure is a clear message instead of an opaque
-/// API rejection.
-fn is_restricted_url(url: &str) -> bool {
-    let lower = url.to_lowercase();
-    lower.starts_with("chrome://")
-        || lower.starts_with("chrome-extension://")
-        || lower.starts_with("edge://")
-        || lower.starts_with("about:")
-        || lower.starts_with("https://chrome.google.com/webstore")
-        || lower.starts_with("https://chromewebstore.google.com")
-}
-
 // ── Public handlers ──────────────────────────────────────────────────────────
 
 /// Handles any non-YouTube/podcast/RSS/Vimeo URL — the "Add Learning" tab's
@@ -71,85 +57,69 @@ fn is_restricted_url(url: &str) -> bool {
 /// checks a bare request can't, so it succeeds where the fetch didn't.
 pub(crate) async fn run_article(url: &str, date_override: &str, use_ai_summary: bool) -> Result<(), String> {
     tracing::debug!("[Article] Fetching {url}");
-    let (doc, warning) = match fetch_and_extract(url).await {
-        Ok(doc) => (doc, None),
+    let (doc, warning, allow_summary) = match fetch_and_extract(url).await {
+        Ok(doc) => (doc, None, use_ai_summary),
         Err(fetch_err) => {
             tracing::debug!("[Article] Plain fetch yielded no article ({fetch_err}) — loading it in a background tab");
             let page = browser::read_url_in_background_tab(url)
                 .await
                 .map_err(|e| format!("Could not extract this page's content: {fetch_err}; loading it in a tab also failed: {e}"))?;
 
-            match extract_article(&page.html, url) {
+            let (doc, warning) = match extract_article(&page.html, url) {
                 Ok(doc) => (doc, None),
                 Err(dom_err) => {
                     let (doc, warning) = article_from_rendered_text(&page, url, &dom_err)
                         .map_err(|e| format!("Could not extract this page's content: {e}"))?;
                     (doc, Some(warning))
                 }
-            }
+            };
+            // The fallback can see signed-in text that wasn't in the pasted URL's response.
+            let warning = if use_ai_summary {
+                let message = "AI summary skipped for browser-loaded content. Open the page and use Add Page Learning to approve sharing its text.";
+                Some(warning.map_or_else(|| message.to_string(), |warning| format!("{warning} {message}")))
+            } else { warning };
+            (doc, warning, false)
         }
     };
 
     let title = if doc.title.trim().is_empty() { url.to_string() } else { doc.title.trim().to_string() };
-    finish_learning_entry(url, "Article", &title, &doc.body, date_override, use_ai_summary, warning)
+    finish_learning_entry(url, "Article", &title, &doc.body, date_override, allow_summary, warning)
         .await
 }
 
-/// Reads the browser's currently active tab and interprets its rendered
-/// text as a learning entry — the counterpart to `run_article`, except the
-/// source is whatever page the user is already looking at rather than a URL
-/// they paste in.
-///
-/// Nothing here runs until the user explicitly asks for it (clicking "Add
-/// Page Learning" in the popup) — the DOM is only ever read on that click,
-/// never observed passively.
-pub(crate) async fn run_focus_page(date_override: &str, use_ai_summary: bool) -> Result<(), String> {
-    let (tab_id, url) = browser::active_tab().await?;
-
-    if url.is_empty() || is_restricted_url(&url) {
-        return Err(
-            "Can't read this page — browser and extension pages aren't accessible to the extension.".to_string(),
-        );
+/// Capture the document selected before the consent prompt, not the active tab now.
+pub async fn run_focus_page(
+    tab_id: i32,
+    document_id: &str,
+    url: &str,
+    date_override: &str,
+    summary_approved: bool,
+) -> Result<(), String> {
+    let source = web_source(url).ok_or("Can't read this page. Open a web page and try again.")?;
+    let metadata_only = source != Source::Article;
+    let page = browser::read_page_dom(tab_id, Some((document_id, url)), metadata_only).await?;
+    if metadata_only {
+        return super::run_add_learning(url, date_override, summary_approved).await;
     }
 
-    // YouTube/podcast/RSS/Vimeo pull structured metadata from their own APIs
-    // and feeds, so there's nothing the DOM could add — hand those straight
-    // to `run_add_learning`. Articles deliberately fall through to the DOM
-    // read below even when recognized: this tab has already rendered the page
-    // and cleared any bot check, which a server-side fetch of the same URL
-    // can't be relied on to do.
-    if is_self_fetching_media_url(&url) {
-        tracing::debug!("[FocusPage] Self-fetching media path — routing directly");
-        return super::run_add_learning(&url, date_override, use_ai_summary).await;
-    }
-
-    tracing::debug!("[FocusPage] Capturing DOM of {url}");
-    let page = browser::read_page_dom(tab_id).await?;
-
-    // The captured HTML goes through the readability pass rather than being
-    // picked apart here: page structure varies too much between sites to
-    // guess at, and `innerText` alone can't tell nav/ads/boilerplate from the
-    // article itself. The pass runs locally, so the page never leaves the
-    // browser — this tab has already rendered it, which is the one thing no
-    // outside fetch of the same URL could reproduce.
-    let (doc, warning) = match extract_article(&page.html, &url) {
+    let (doc, warning) = match extract_article(&page.html, url) {
         Ok(doc) => (doc, None),
         Err(dom_err) => {
-            let (doc, warning) = article_from_rendered_text(&page, &url, &dom_err)
+            let (doc, warning) = article_from_rendered_text(&page, url, &dom_err)
                 .map_err(|e| format!("Could not extract this page's content: {e}"))?;
             (doc, Some(warning))
         }
     };
 
-    let title = if doc.title.trim().is_empty() { url.clone() } else { doc.title.trim().to_string() };
+    let title = if doc.title.trim().is_empty() { url } else { doc.title.trim() };
     tracing::debug!("[FocusPage] Extracted {} words", doc.body.split_whitespace().count());
 
-    finish_learning_entry(&url, "Page", &title, &doc.body, date_override, use_ai_summary, warning).await
+    finish_learning_entry(url, "Page", title, &doc.body, date_override, summary_approved, warning).await
 }
 
 /// Shared tail end of both handlers above: computes LIX/reading time,
-/// optionally summarises with BART, builds the analytics block, and submits
-/// to YourLearning. `extraction_warning` carries a diagnostic from whichever
+/// optionally summarises with BART, and prepares a YourLearning draft.
+/// `extraction_warning` carries a diagnostic from whichever
 /// readability step ran upstream (a page that yielded no article, thin
 /// content, etc.) so it can be surfaced next to any summarisation warning
 /// instead of being silently dropped.
@@ -162,8 +132,7 @@ async fn finish_learning_entry(
     use_ai_summary: bool,
     extraction_warning: Option<String>,
 ) -> Result<(), String> {
-    tracing::debug!("[{primary_label}] Title: {title:?}");
-    tracing::debug!("[{primary_label}] Body text ({} chars)", body_text.len());
+    tracing::debug!("[{primary_label}] Body text ({} bytes)", body_text.len());
 
     // ── Compute LIX / reading time (always, no token needed) ─────────────────
     let lix = compute_lix(body_text);
@@ -187,7 +156,7 @@ async fn finish_learning_entry(
     let mut hf_warning: Option<String> = None;
     let description = if use_ai_summary && hf_api_token().await.is_some() {
         let summary_result = summarize_with_bart(body_text).await;
-        tracing::debug!("[{primary_label}] Summary: {summary_result:?}");
+
         match summary_result {
             Ok(Some(s)) => s,
             Ok(None) => String::new(),

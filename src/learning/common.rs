@@ -5,6 +5,7 @@ use dioxus_logger::tracing;
 use dom_smoothie::{Article, Config, Readability};
 
 pub(crate) const YOURLEARNING_URL: &str = "https://yourlearning.ibm.com/add-learning";
+
 const PENDING_ADD_LEARNING_KEY: &str = "PENDING_ADD_LEARNING";
 
 // ── URL routing ───────────────────────────────────────────────────────────────
@@ -14,198 +15,56 @@ const PENDING_ADD_LEARNING_KEY: &str = "PENDING_ADD_LEARNING";
 /// adding a learning — all URL routing lives here so individual handler
 /// modules stay focused on their own media type.
 pub async fn run_add_learning(url: &str, date_override: &str, use_ai_summary: bool) -> Result<(), String> {
-    let url = url.trim().to_string();
-
-    if !url.starts_with("http://") && !url.starts_with("https://") {
+    let url = url.trim();
+    let Some(source) = web_source(url) else {
         return Err(
             "Please paste a full URL starting with https://\n\nSupported sources:\n  • YouTube       youtube.com/watch or youtu.be\n  • Apple Podcast podcasts.apple.com\n  • Spotify       open.spotify.com/episode\n  • Vimeo         vimeo.com\n  • RSS feed      .xml / .rss or known feed hosts\n  • Article       any other https:// page".to_string()
         );
-    }
+    };
 
-    if is_youtube_url(&url) {
-        tracing::debug!("Youtube Entry");
-        youtube::run_youtube_learning(&url, date_override, use_ai_summary).await
-    } else if url.contains("podcasts.apple.com") {
-        tracing::debug!("Apple Podcast Entry");
-        apple_podcast::run_apple_podcast(&url, date_override, use_ai_summary).await
-    } else if url.contains("open.spotify.com/episode/") {
-        tracing::debug!("Spotify Podcast Entry");
-        spotify_podcast::run_spotify_podcast(&url, date_override, use_ai_summary).await
-    } else if is_rss_feed_url(&url) {
-        tracing::debug!("RSS Podcast Entry");
-        rss_podcast::run_rss_podcast(&url, date_override, use_ai_summary).await
-    } else if is_vimeo_url(&url) {
-        tracing::debug!("Vimeo Entry");
-        vimeo::run_vimeo(&url, date_override, use_ai_summary).await
-    } else {
-        tracing::debug!("Default (Article) Entry");
-        article::run_article(&url, date_override, use_ai_summary).await
+    match source {
+        Source::YouTube => youtube::run_youtube_learning(url, date_override, use_ai_summary).await,
+        Source::Apple => apple_podcast::run_apple_podcast(url, date_override, use_ai_summary).await,
+        Source::Spotify => spotify_podcast::run_spotify_podcast(url, date_override, use_ai_summary).await,
+        Source::Rss => rss_podcast::run_rss_podcast(url, date_override, use_ai_summary).await,
+        Source::Vimeo => vimeo::run_vimeo(url, date_override, use_ai_summary).await,
+        Source::Article => article::run_article(url, date_override, use_ai_summary).await,
     }
 }
 
-/// Reads the browser's currently active tab and interprets its rendered
-/// text as a learning entry. Unlike `run_add_learning`, there's no URL to
-/// route on — the source is whatever page the user is already looking at.
-pub async fn run_focus_page_learning(date_override: &str, use_ai_summary: bool) -> Result<(), String> {
-    article::run_focus_page(date_override, use_ai_summary).await
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Source {
+    YouTube,
+    Apple,
+    Spotify,
+    Rss,
+    Vimeo,
+    Article,
 }
 
-/// Returns true for YouTube watch pages (both the standard `youtube.com/watch`
-/// URL and the `youtu.be/` short-link form) — shared between `run_add_learning`
-/// and the focus-page handler, which uses it to route straight to the YouTube
-/// path instead of reading the page DOM.
-pub(crate) fn is_youtube_url(url: &str) -> bool {
-    url.contains("youtube.com/watch") || url.contains("youtu.be/")
+pub(crate) fn web_source(url: &str) -> Option<Source> {
+    let url = web_sys::Url::new(url).ok()?;
+    if !matches!(url.protocol().as_str(), "https:" | "http:") {
+        return None;
+    }
+    Some(classify_source(url.hostname().trim_end_matches('.'), &url.pathname()))
 }
 
-/// Returns true if `url` matches one of the learning paths above that fetch
-/// their own metadata directly (YouTube, Apple Podcasts, Spotify, RSS,
-/// Vimeo, known article publishers) rather than needing the page's rendered
-/// DOM.
-///
-/// There's no reliable way to detect from a URL alone whether a page sits
-/// behind a login or is otherwise sensitive — a content script can't inspect
-/// auth state or document classification before rendering it. So rather than
-/// try to flag "sensitive" pages, this flips the check around: only pages we
-/// already know how to read *without* touching their DOM get to skip the
-/// focus-page consent prompt. Everything else — including pages we've simply
-/// never seen before — still asks.
-pub fn is_known_learning_url(url: &str) -> bool {
-    is_self_fetching_media_url(url) || is_known_article_url(url)
+fn classify_source(host: &str, path: &str) -> Source {
+    match host {
+        "youtube.com" | "www.youtube.com" | "m.youtube.com" if path == "/watch" => Source::YouTube,
+        "youtu.be" if path.len() > 1 => Source::YouTube,
+        "podcasts.apple.com" => Source::Apple,
+        "open.spotify.com" if path.starts_with("/episode/") => Source::Spotify,
+        "vimeo.com" | "www.vimeo.com" | "player.vimeo.com"
+            if path.len() > 1 && !["/channels", "/groups", "/album"].iter().any(|p| path.starts_with(p)) => Source::Vimeo,
+        _ if is_rss_feed(host, path) => Source::Rss,
+        _ => Source::Article,
+    }
 }
 
-/// Returns true for the sources whose handlers pull structured metadata from
-/// a dedicated API or feed (YouTube, Apple Podcasts, Spotify, RSS, Vimeo) —
-/// i.e. the ones that genuinely have nothing to gain from the page's DOM.
-///
-/// Article publishers are deliberately *not* included: recognizing one is
-/// only reason enough to skip the consent prompt, never reason to throw away
-/// a rendered DOM we already have. When the user is looking at an article, a
-/// real browser tab has already run its JS and cleared any bot check, so its
-/// DOM beats anything a server-side fetch of the same URL can retrieve.
-pub(crate) fn is_self_fetching_media_url(url: &str) -> bool {
-    is_youtube_url(url)
-        || url.contains("podcasts.apple.com")
-        || url.contains("open.spotify.com/episode/")
-        || is_rss_feed_url(url)
-        || is_vimeo_url(url)
-}
-
-/// Returns true for a curated set of well-known article/blog/news publishers
-/// — public pages whose content carries no expectation of privacy, so
-/// `is_known_learning_url` lets them skip the focus-page consent prompt the
-/// same way YouTube, podcasts, RSS feeds, and Vimeo do. Deliberately kept to
-/// major, unambiguous publishers — obscure or personal blogs still ask first.
-///
-/// This governs *only* the prompt. Matching here doesn't change how the page
-/// is read: articles go through the DOM-reading path either way.
-fn is_known_article_url(url: &str) -> bool {
-    let lower = url.to_lowercase();
-    let article_domains = [
-        // Publishing platforms / reference
-        "medium.com",
-        "substack.com",
-        "dev.to",
-        "hashnode.com",
-        "wikipedia.org",
-        "britannica.com",
-        // General news
-        "nytimes.com",
-        "washingtonpost.com",
-        "theguardian.com",
-        "bbc.com",
-        "bbc.co.uk",
-        "reuters.com",
-        "bloomberg.com",
-        "wsj.com",
-        "ft.com",
-        "cnn.com",
-        "npr.org",
-        "apnews.com",
-        "economist.com",
-        "time.com",
-        "usatoday.com",
-        "latimes.com",
-        "politico.com",
-        "axios.com",
-        "vox.com",
-        "slate.com",
-        "theatlantic.com",
-        "newyorker.com",
-        "nbcnews.com",
-        "cbsnews.com",
-        "abcnews.go.com",
-        "aljazeera.com",
-        "newsweek.com",
-        // Business
-        "forbes.com",
-        "fortune.com",
-        "hbr.org",
-        "fastcompany.com",
-        "businessinsider.com",
-        "cnbc.com",
-        "inc.com",
-        "entrepreneur.com",
-        // Tech news
-        "wired.com",
-        "techcrunch.com",
-        "arstechnica.com",
-        "theverge.com",
-        "engadget.com",
-        "venturebeat.com",
-        "gizmodo.com",
-        "zdnet.com",
-        "cnet.com",
-        "thenextweb.com",
-        "techradar.com",
-        "tomshardware.com",
-        "mashable.com",
-        // Science
-        "nature.com",
-        "scientificamerican.com",
-        "newscientist.com",
-        "phys.org",
-        "quantamagazine.org",
-        "sciencedaily.com",
-        "spectrum.ieee.org",
-        // Developer / engineering blogs
-        "smashingmagazine.com",
-        "css-tricks.com",
-        "freecodecamp.org",
-        "infoq.com",
-        "stackoverflow.blog",
-        "martinfowler.com",
-        "realpython.com",
-        // Company engineering / newsroom blogs
-        "github.blog",
-        "netflixtechblog.com",
-        "engineering.fb.com",
-        "developer.ibm.com",
-        "ibm.com/blog",
-        "aws.amazon.com/blogs",
-        "blogs.microsoft.com",
-        "news.microsoft.com",
-        "techcommunity.microsoft.com",
-        "blog.google",
-        "developers.googleblog.com",
-        "cloud.google.com/blog",
-        "engineering.atspotify.com",
-        "shopify.engineering",
-        "slack.engineering",
-        "eng.uber.com",
-    ];
-    article_domains.iter().any(|d| lower.contains(d))
-}
-
-/// Returns true if the URL looks like a direct podcast RSS feed rather than a
-/// web page.  Heuristics (in priority order):
-/// - well-known feed hosting domains
-/// - common feed path segments (/feed, /rss, …)
-/// - explicit .xml / .rss file extension
-fn is_rss_feed_url(url: &str) -> bool {
-    let lower = url.to_lowercase();
-
-    // Well-known RSS hosting domains
+fn is_rss_feed(host: &str, path: &str) -> bool {
+    let path = path.to_ascii_lowercase();
     let feed_domains = [
         "feeds.simplecast.com",
         "feeds.buzzsprout.com",
@@ -216,35 +75,29 @@ fn is_rss_feed_url(url: &str) -> bool {
         "feeds.acast.com",
         "feeds.captivate.fm",
         "feeds.podcastmirror.com",
-        "anchor.fm/s/",
-        "audioboom.com/channels/",
         "rss.art19.com",
-        "omny.fm/shows/",
-        "pinecast.com/feed/",
         "podcasts.files.bbci.co.uk",
     ];
-    if feed_domains.iter().any(|d| lower.contains(d)) {
-        return true;
-    }
-
-    // Path-segment heuristics
-    let feed_segments = ["/feed/", "/feed.xml", "/rss", "/podcast.xml", "/episodes.xml"];
-    if feed_segments.iter().any(|s| lower.contains(s)) {
-        return true;
-    }
-
-    // Explicit .xml / .rss extension (strip query string first)
-    let path = lower.split('?').next().unwrap_or(&lower);
-    path.ends_with(".xml") || path.ends_with(".rss")
+    let feed_paths = [("anchor.fm", "/s/"), ("audioboom.com", "/channels/"), ("omny.fm", "/shows/"), ("pinecast.com", "/feed/")];
+    feed_domains.contains(&host)
+        || feed_paths.iter().any(|(domain, prefix)| host == *domain && path.starts_with(prefix))
+        || path.split('/').any(|segment| matches!(segment, "feed" | "rss"))
+        || path.ends_with(".xml")
+        || path.ends_with(".rss")
 }
 
-/// Returns true for vimeo.com watch pages and player.vimeo.com embed URLs.
-fn is_vimeo_url(url: &str) -> bool {
-    let lower = url.to_lowercase();
-    lower.contains("vimeo.com/")
-        && !lower.contains("vimeo.com/channels")
-        && !lower.contains("vimeo.com/groups")
-        && !lower.contains("vimeo.com/album")
+#[cfg(test)]
+mod source_tests {
+    use super::*;
+
+    #[test]
+    fn routes_by_host_and_path() {
+        assert!(matches!(classify_source("m.youtube.com", "/watch"), Source::YouTube));
+        assert!(matches!(classify_source("open.spotify.com", "/episode/id"), Source::Spotify));
+        assert!(matches!(classify_source("notes.example", "/notes/open.spotify.com/episode/id"), Source::Article));
+        assert!(matches!(classify_source("notes.example", "/rss-research"), Source::Article));
+        assert!(matches!(classify_source("notes.example", "/rss"), Source::Rss));
+    }
 }
 
 // ── HF Inference API (bart-large-cnn) ────────────────────────────────────────

@@ -1,4 +1,4 @@
-use js_sys::{Object, Reflect};
+use js_sys::{Array, Object, Reflect};
 use wasm_bindgen::prelude::*;
 use wasm_bindgen::JsCast;
 
@@ -6,9 +6,6 @@ use wasm_bindgen::JsCast;
 extern "C" {
     #[wasm_bindgen(js_namespace = ["chrome", "tabs"], js_name = create)]
     fn tabs_create(properties: JsValue) -> js_sys::Promise;
-
-    #[wasm_bindgen(js_namespace = ["chrome", "tabs"], js_name = query)]
-    fn tabs_query(query_info: JsValue) -> js_sys::Promise;
 
     #[wasm_bindgen(js_namespace = ["chrome", "tabs"], js_name = get)]
     fn tabs_get(tab_id: i32) -> js_sys::Promise;
@@ -45,7 +42,9 @@ pub(crate) async fn sleep(ms: i32) {
 // time, so nothing gets evaluated from a string at runtime; `page_dom_extractor`
 // just hands back a reference to that pre-existing function.
 #[wasm_bindgen(inline_js = "
-function __owlsExtractPageDom() {
+function __owlsExtractPageDom(expectedUrl, metadataOnly = false) {
+    if (expectedUrl && location.href !== expectedUrl) return null;
+    if (metadataOnly) return {};
     return {
         title: document.title || '',
         text: (document.body ? document.body.innerText : '') || '',
@@ -119,7 +118,7 @@ async fn wait_for_tab_then_read(tab_id: i32) -> Result<PageDom, String> {
 
         if status == "complete" {
             sleep(SETTLE_MS).await;
-            return read_page_dom(tab_id).await;
+            return read_page_dom(tab_id, None, false).await;
         }
     }
 
@@ -140,27 +139,41 @@ pub async fn run_add_learning_in_background(
     Reflect::set(&message, &"dateOverride".into(), &date_override.into()).map_err(|e| js_err(&e))?;
     Reflect::set(&message, &"useAiSummary".into(), &use_ai_summary.into()).map_err(|e| js_err(&e))?;
 
-    send_message_await_ok(message).await
+    send_worker_message(message).await.map(|_| ())
 }
 
-/// Hands the "read the active tab's DOM and interpret it" request off to the
-/// background service worker, same handoff as `run_add_learning_in_background`
-/// (and for the same reason — the popup can close mid-flight).
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FocusPageTarget {
+    pub tab_id: i32,
+    pub document_id: String,
+    pub url: String,
+}
+
+pub async fn focus_page_target() -> Result<FocusPageTarget, String> {
+    let message = Object::new();
+    Reflect::set(&message, &"type".into(), &"get_focus_page_target".into()).map_err(|e| js_err(&e))?;
+    let response = send_worker_message(message).await?;
+    let target = Reflect::get(&response, &"target".into()).map_err(|e| js_err(&e))?;
+    serde_wasm_bindgen::from_value(target).map_err(|e| e.to_string())
+}
+
 pub async fn run_focus_page_learning_in_background(
+    target: &FocusPageTarget,
     date_override: &str,
-    use_ai_summary: bool,
+    summary_approved: bool,
 ) -> Result<(), String> {
     let message = Object::new();
     Reflect::set(&message, &"type".into(), &"add_focus_page_learning".into()).map_err(|e| js_err(&e))?;
+    let target = serde_wasm_bindgen::to_value(target).map_err(|e| e.to_string())?;
+    Reflect::set(&message, &"target".into(), &target).map_err(|e| js_err(&e))?;
     Reflect::set(&message, &"dateOverride".into(), &date_override.into()).map_err(|e| js_err(&e))?;
-    Reflect::set(&message, &"useAiSummary".into(), &use_ai_summary.into()).map_err(|e| js_err(&e))?;
+    Reflect::set(&message, &"summaryApproved".into(), &summary_approved.into()).map_err(|e| js_err(&e))?;
 
-    send_message_await_ok(message).await
+    send_worker_message(message).await.map(|_| ())
 }
 
-/// Sends `message` to the background service worker and unwraps its
-/// `{ok, message}` response into a `Result`.
-async fn send_message_await_ok(message: Object) -> Result<(), String> {
+async fn send_worker_message(message: Object) -> Result<JsValue, String> {
     let response = wasm_bindgen_futures::JsFuture::from(runtime_send_message(message.into()))
         .await
         .map_err(|e| js_err(&e))?;
@@ -171,7 +184,7 @@ async fn send_message_await_ok(message: Object) -> Result<(), String> {
         .unwrap_or(false);
 
     if ok {
-        Ok(())
+        Ok(response)
     } else {
         let text = Reflect::get(&response, &"message".into())
             .ok()
@@ -179,37 +192,6 @@ async fn send_message_await_ok(message: Object) -> Result<(), String> {
             .unwrap_or_else(|| "No response from background worker.".to_string());
         Err(text)
     }
-}
-
-/// Returns the id and URL of the active tab in the most recently focused
-/// normal browser window — i.e. whatever page the user was just looking at.
-/// Uses `lastFocusedWindow` rather than `currentWindow` because this runs in
-/// the background service worker, which has no window of its own for
-/// `currentWindow` to resolve against.
-pub async fn active_tab() -> Result<(i32, String), String> {
-    let query_info = Object::new();
-    Reflect::set(&query_info, &"active".into(), &true.into()).map_err(|e| js_err(&e))?;
-    Reflect::set(&query_info, &"lastFocusedWindow".into(), &true.into()).map_err(|e| js_err(&e))?;
-
-    let result = wasm_bindgen_futures::JsFuture::from(tabs_query(query_info.into()))
-        .await
-        .map_err(|e| js_err(&e))?;
-    let tabs: js_sys::Array = result.unchecked_into();
-    let tab = tabs.get(0);
-    if tab.is_undefined() {
-        return Err("Could not find the active browser tab.".to_string());
-    }
-
-    let id = Reflect::get(&tab, &"id".into())
-        .ok()
-        .and_then(|v| v.as_f64())
-        .ok_or_else(|| "Active tab has no id.".to_string())? as i32;
-    let url = Reflect::get(&tab, &"url".into())
-        .ok()
-        .and_then(|v| v.as_string())
-        .unwrap_or_default();
-
-    Ok((id, url))
 }
 
 /// The rendered content of a tab's page, as read directly from its live DOM.
@@ -225,16 +207,22 @@ pub struct PageDom {
     pub html: String,
 }
 
-/// Injects a small script into `tab_id` that reads the page's title, rendered
-/// text, and raw HTML in one shot, and returns them.
-///
-/// This only runs when explicitly requested (the user clicking "Add Page
-/// Learning" in the popup) — nothing here observes tabs passively.
-pub async fn read_page_dom(tab_id: i32) -> Result<PageDom, String> {
+/// Reads the chosen document, never a replacement loaded into the same tab.
+pub async fn read_page_dom(
+    tab_id: i32,
+    source: Option<(&str, &str)>,
+    metadata_only: bool,
+) -> Result<PageDom, String> {
     let target = Object::new();
-    Reflect::set(&target, &"tabId".into(), &(tab_id as f64).into()).map_err(|e| js_err(&e))?;
+    Reflect::set(&target, &"tabId".into(), &tab_id.into()).map_err(|e| js_err(&e))?;
 
     let details = Object::new();
+    if let Some((document_id, url)) = source {
+        let ids = Array::of1(&document_id.into());
+        Reflect::set(&target, &"documentIds".into(), &ids).map_err(|e| js_err(&e))?;
+        let args = Array::of2(&url.into(), &metadata_only.into());
+        Reflect::set(&details, &"args".into(), &args).map_err(|e| js_err(&e))?;
+    }
     Reflect::set(&details, &"target".into(), &target.into()).map_err(|e| js_err(&e))?;
     Reflect::set(&details, &"func".into(), &page_dom_extractor()).map_err(|e| js_err(&e))?;
 
@@ -242,13 +230,12 @@ pub async fn read_page_dom(tab_id: i32) -> Result<PageDom, String> {
         .await
         .map_err(|e| js_err(&e))?;
 
-    let results: js_sys::Array = result.unchecked_into();
+    let results: Array = result.unchecked_into();
     let first = results.get(0);
-    if first.is_undefined() {
-        return Err("Could not read the page's content.".to_string());
+    let payload = Reflect::get(&first, &"result".into()).unwrap_or(JsValue::UNDEFINED);
+    if payload.is_null() || payload.is_undefined() {
+        return Err("The page changed or could not be read. Try again from the page you want to add.".to_string());
     }
-
-    let payload = Reflect::get(&first, &"result".into()).map_err(|e| js_err(&e))?;
     let title = Reflect::get(&payload, &"title".into())
         .ok()
         .and_then(|v| v.as_string())
@@ -268,5 +255,6 @@ pub async fn read_page_dom(tab_id: i32) -> Result<PageDom, String> {
 fn js_err(value: &JsValue) -> String {
     value
         .as_string()
-        .unwrap_or_else(|| "failed to open tab".to_string())
+        .or_else(|| Reflect::get(value, &"message".into()).ok().and_then(|v| v.as_string()))
+        .unwrap_or_else(|| "Browser request failed.".to_string())
 }

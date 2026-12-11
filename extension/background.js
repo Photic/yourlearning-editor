@@ -1,66 +1,63 @@
-// YourLearning Editor — background service worker (Manifest V3)
-//
-// Runs the add-learning pipeline (fetch metadata, summarize, hand off to the
-// content script) here rather than in the popup, since Chrome tears the
-// popup's JS down the instant it loses focus — the service worker survives
-// as long as there's pending work (a pending fetch, a pending message
-// response), so a task keeps running even if the popup gets closed mid-flight.
-
-import {
-  ready,
-  run_add_learning,
-  run_focus_page_learning,
-  focus_page_needs_consent,
-} from "./background_wasm.js";
+// Keep the learning pipeline in the worker so closing the popup doesn't cancel it.
+import { ready, run_add_learning, run_focus_page_learning } from "./background_wasm.js";
 
 ready.catch((error) => console.error("[OWLS] Could not load the worker:", error));
 
-chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
-  if (message?.type === "add_learning") {
-    (async () => {
-      try {
-        await ready;
-        await run_add_learning(message.url, message.dateOverride, message.useAiSummary);
-        sendResponse({ ok: true });
-      } catch (error) {
-        sendResponse({ ok: false, message: String(error) });
-      }
-    })();
+const handlers = {
+  async add_learning(message, sender) {
+    if (!isPopup(sender)) throw new Error("Open the OWLS popup to add a URL.");
+    await ready;
+    await run_add_learning(message.url, message.dateOverride, message.useAiSummary);
+  },
 
-    return true; // keep the message channel open for the async sendResponse above
+  async get_focus_page_target(_message, sender) {
+    if (!isPopup(sender)) {
+      return { target: checkedTarget(sender.tab?.id, sender.documentId, sender.url, sender.frameId) };
+    }
+
+    const [tab] = await chrome.tabs.query({ active: true, lastFocusedWindow: true, windowType: "normal" });
+    if (!tab || !isWebUrl(tab.url)) throw new Error("Can't read this page. Open a web page and try again.");
+
+    const [document] = await chrome.scripting.executeScript({
+      target: { tabId: tab.id },
+      func: () => location.href,
+    });
+    if (document?.result !== tab.url) throw new Error("The page changed. Try again from the page you want to add.");
+    return { target: checkedTarget(tab.id, document.documentId, document.result, document.frameId) };
+  },
+
+  async add_focus_page_learning(message, sender) {
+    const { tabId, documentId, url } = message.target ?? {};
+    checkedTarget(tabId, documentId, url, 0);
+    if (!isPopup(sender) && (sender.tab?.id !== tabId || sender.documentId !== documentId || sender.frameId !== 0 || sender.url !== url)) {
+      throw new Error("The page changed. Try again from the page you want to add.");
+    }
+    await ready;
+    await run_focus_page_learning(tabId, documentId, url, message.dateOverride, message.summaryApproved === true);
+  },
+};
+
+function isPopup(sender) {
+  return sender.url === chrome.runtime.getURL("index.html");
+}
+
+function isWebUrl(url) {
+  return /^https?:\/\//.test(url ?? "");
+}
+
+function checkedTarget(tabId, documentId, url, frameId) {
+  if (!Number.isInteger(tabId) || tabId < 0 || typeof documentId !== "string" || !documentId || !isWebUrl(url) || frameId !== 0) {
+    throw new Error("Can't read this page. Open a web page and try again.");
   }
+  return { tabId, documentId, url };
+}
 
-  if (message?.type === "add_focus_page_learning") {
-    (async () => {
-      try {
-        await ready;
-        await run_focus_page_learning(message.dateOverride, message.useAiSummary);
-        sendResponse({ ok: true });
-      } catch (error) {
-        sendResponse({ ok: false, message: String(error) });
-      }
-    })();
+chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
+  if (!Object.hasOwn(handlers, message?.type)) return false;
 
-    return true; // keep the message channel open for the async sendResponse above
-  }
-
-  // Asked by the in-page panel before it captures anything: the popup shows a
-  // consent toast under the same conditions, but it decides them with Rust it
-  // can call directly. A content script can't, so it asks here instead of
-  // reimplementing the known-site list in JS.
-  if (message?.type === "focus_page_consent_check") {
-    (async () => {
-      try {
-        await ready;
-        const needsConsent = await focus_page_needs_consent(message.useAiSummary);
-        sendResponse({ ok: true, needsConsent });
-      } catch (error) {
-        sendResponse({ ok: false, message: String(error) });
-      }
-    })();
-
-    return true; // keep the message channel open for the async sendResponse above
-  }
-
-  return false;
+  handlers[message.type](message, sender).then(
+    (result) => sendResponse({ ok: true, ...result }),
+    (error) => sendResponse({ ok: false, message: String(error?.message ?? error) }),
+  );
+  return true;
 });
