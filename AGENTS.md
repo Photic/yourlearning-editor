@@ -11,14 +11,15 @@ This file provides context for any AI agent working on this project. **Keep it u
 **OWLS** (Organising Web Links & Summaries) is a Chrome extension (Manifest V3)
 for logging personal learning entries. The user supplies a URL — by pasting one
 into the popup, or by capturing the page they're already on — and the extension
-fetches the metadata, optionally generates an AI summary, records the entry in
-its own history, then opens IBM's YourLearning "add learning" form with every
-field prefilled. Submitting that form is left to the user; the extension fills
-it in and stops there.
+fetches metadata, optionally generates an AI summary, and opens a prefilled
+IBM YourLearning draft. The extension records the draft in local history, not
+whether it's submitted. The user reviews it, chooses an activity type if needed,
+and submits it.
 
 Both halves are Rust compiled to WASM: the popup UI and the background service
 worker are two binary targets of one crate. There is no server, no database,
-and no native host — history and settings live in `chrome.storage.local`.
+and no native host. Settings and history use `chrome.storage.local`; pending
+form drafts use `chrome.storage.session`, one per destination tab.
 
 **Supported content sources:**
 - YouTube (`youtube.com/watch`, `youtu.be/`)
@@ -42,8 +43,8 @@ and no native host — history and settings live in `chrome.storage.local`.
   Both entry points send the identical `add_focus_page_learning` message and
   are subject to the identical consent rules — see **In-page panel** below.
 
-**Page content is parsed locally and never leaves the browser.** Captured HTML
-goes through `extract_article` in `learning/common.rs`, a readability pass
+**Page content is parsed locally.** Captured HTML goes through
+`extract_article` in `learning/common.rs`, a readability pass
 (`dom_smoothie`, a Rust port of the algorithm behind Firefox's Reader View)
 that scores the document and returns the article's title and text. Site
 structure varies too much to hand-parse, and raw `innerText` can't separate
@@ -53,32 +54,25 @@ bot-check interstitial or a consent wall looks like. When readability fails on
 a DOM already in hand, `innerText` is the last resort and the entry carries a
 warning saying so.
 
-Only YouTube/Apple/Spotify/RSS/Vimeo URLs bypass the capture entirely — their
-handlers pull structured metadata from dedicated APIs and feeds. Article
-publishers on the known-domains list skip the *consent prompt* but are still
-captured, since a rendered tab has already cleared any bot check that a
-server-side fetch of the same URL cannot be relied on to do.
+Only YouTube/Apple/Spotify/RSS/Vimeo handlers skip reading the rendered HTML;
+they fetch metadata from the source instead. Routing uses the parsed hostname
+and path, not substrings of the whole URL.
 
-**The one exception is Spotify.** `spotify_podcast.rs` still calls Jina Reader
-(`GET https://r.jina.ai/<episode-url>`) to recover the episode description,
-because there is no local source for it: the episode page ships zero JSON-LD,
-no `og:description`, and nothing a readability pass can grab — it renders
-entirely in JS. The embed page's `__NEXT_DATA__` covers title, show, duration
-and release date; only the description needs the round trip. Note this shares
-`r.jina.ai`'s anonymous per-IP rate limit, so it can fail the same way the
-article path used to.
+Spotify may call Jina Reader (`GET https://r.jina.ai/<episode-url>`) when
+its episode title or description is missing from the direct responses. That
+fallback sends the episode URL, not the captured page. It can fail if Jina's
+anonymous rate limit is hit.
 
-**Consent** — article extraction is local, so the only page content that can
-leave the machine is what the AI summary sends to Hugging Face. The
-confirmation toast fires only when the summary is on *and* the site isn't on
-the known list; with the summary off, nothing is sent and nothing is asked.
-(Spotify's fallback sends the episode *URL* to Jina, never captured page
-content, and Spotify is on the known list.)
+**Consent** — AI summaries are off by default. With summaries on, both
+current-page actions ask before sending text to Hugging Face, regardless of the
+site. Chrome's tab ID, document ID, and URL are fixed before the prompt. The
+worker uses that document, not the currently active tab, and rejects navigation
+or a changed URL. Pasted articles whose text comes from the background-tab
+fallback are not sent to Hugging Face; open the page and use current-page
+capture to approve sharing instead.
 
-**Entry date** — a date typed by the user wins; otherwise today's. Pages report
-their own dates too inconsistently to use: publishers split between displaying
-the publication date and the last-modified one, so either choice contradicts
-the date on screen often enough to be worse than no guess at all.
+**Entry date** — a user-supplied date wins. Articles and captured pages use
+today; videos and podcasts can use their publication date when available.
 
 ---
 
@@ -86,19 +80,28 @@ the date on screen often enough to be worse than no guess at all.
 
 | Layer | Technology |
 |---|---|
-| Packaging | Chrome extension, Manifest V3 |
+| Packaging | Chrome 106+, Manifest V3 |
 | Popup UI | Rust + [Dioxus](https://dioxuslabs.com/) 0.7, compiled to WASM (`src/main.rs`) |
 | Background worker | Rust compiled to WASM (`src/bin/background.rs`), loaded by `extension/background.js` |
 | Browser APIs | `wasm-bindgen` bindings to `chrome.*` — no JS wrapper library |
 | HTTP | JS `fetch()` via `wasm-bindgen` (`src/http.rs`) |
-| Persistence | `chrome.storage.local` — settings and entry history |
+| Persistence | `chrome.storage.local` for settings/history, `chrome.storage.session` for pending drafts |
 | Readability | [`dom_smoothie`](https://crates.io/crates/dom_smoothie) 0.18 |
 | AI summaries | Hugging Face Inference API (requires HF token) |
 
 The pipeline runs in the **background worker**, not the popup: Chrome tears a
-popup's JS down the instant it loses focus, while the service worker survives
-as long as there's pending work. The popup is a thin UI that hands requests off
-via `chrome.runtime.sendMessage` and awaits the result.
+popup's JS down when it loses focus, but the service worker can keep running
+subject to Chrome's time limits.
+The popup hands requests off via `chrome.runtime.sendMessage`. History writes
+and clears run in the worker under one lock. Adding a URL that is already in
+history moves it to the top; different URLs can have the same title.
+
+The YourLearning content script requests only its own tab's draft. It waits for
+the form, verifies that the fields kept their values, then acknowledges autofill.
+On failure the draft remains available if the user reloads the same tab. Closing
+the tab or restarting the browser or extension discards pending autofill drafts.
+Only YouTube and Vimeo drafts try to select Video; other types are chosen by the
+user.
 
 ---
 
@@ -114,8 +117,8 @@ src/                    # One crate (`owls-ui`), two WASM binary targets
   storage.rs            # chrome.storage.local — settings + history
   http.rs               # JS fetch() bindings: GET / POST-JSON with timeout
   learning/
-    mod.rs              # Re-exports the crate's three public entry points
-    common.rs           # URL routing, readability, LIX, HF summary, submission
+    mod.rs              # Re-exports the learning entry points
+    common.rs           # URL routing, readability, LIX, HF summary, draft handoff
     article.rs          # Article + focus-page handlers
     youtube.rs
     apple_podcast.rs
@@ -126,13 +129,14 @@ assets/
   styles.css            # All popup styles (single stylesheet)
 extension/              # Static extension files, copied into the bundle as-is
   manifest.json         # MV3 manifest
-  background.js         # Service worker: inits the wasm, routes messages
+  background.js         # Service worker: waits for WASM and routes messages
   content.js            # Autofills the YourLearning form
   panel.js              # The in-page rail (see below)
   icon{16,32,48,128}.png
 dist/public/            # Build output — this is what you load unpacked
 build-extension.sh      # Builds both wasm targets, assembles dist/public
-release.sh              # Version bump across Cargo.toml + manifest, then tag
+tests/                  # Node tests for the form and packaged worker, no live requests
+release.sh              # Update the manifest and Cargo version/lockfile, then tag
 add-learning.sh         # Standalone bash predecessor (yt-dlp → form fill);
                         # not part of the extension or its build
 ```
@@ -141,17 +145,12 @@ add-learning.sh         # Standalone bash predecessor (yt-dlp → form fill);
 paper over. The popup goes through `dx bundle` (it's a real Dioxus app with
 HTML and assets); the worker goes through `dx build --bin background`, since it
 has no UI and needs none of that packaging. The worker's generated glue
-hardcodes the hashed `.wasm` filename it was built against, so the script
-renames both outputs to stable names and patches that reference — which is what
-lets the checked-in `extension/background.js` `import` them without knowing any
-hash. Old hashed outputs aren't cleaned between runs, so the script wipes
-`dist` and both `target/dx` build directories up front. That's not tidiness:
-`dx bundle` copies its whole asset directory into `dist/public`, so without the
-wipe every stylesheet and wasm blob the project has ever produced ships in the
-unpacked extension (164 files / 133MB, against 3 files / 4.7MB for one build's
-worth), and on the worker side a stale `.js` can be paired with a fresh
-`.wasm`. Clearing it costs nothing — copying the stale pile took longer than
-rebuilding it.
+hardcodes a hashed `.wasm` filename. The script renames the worker outputs and
+exports Dioxus's existing initialization promise so the worker waits for one
+WASM instance. `dist` and the `target/dx` output for both binaries are cleared
+before rebuilding to avoid shipping stale assets. Use dx 0.7.9 and the checked-in
+Cargo lockfile. The workflow runs Rust and Node regression tests on pull requests,
+main, and release tags; only tags can publish a draft release.
 
 ---
 
@@ -190,7 +189,7 @@ not Avenir, so its numbers are ~45% wide and describe a layout nobody sees.
 **Toasts** — a single shared toast (`app.rs`, provided via Dioxus context so
 any tab can raise one) replaces one-off inline confirm banners. A toast with
 an action (e.g. "Yes, send it" / "Cancel") stays up until the user picks one;
-a plain info toast (no action) auto-dismisses after ~2.5s. Used today for the
+a plain info toast (no action) auto-dismisses after 8 seconds. Used today for the
 AI-consent prompt on "Add Page Learning" and the Clear History confirmation.
 
 ---
@@ -209,17 +208,15 @@ the right edge of the viewport that expands into a card on hover.
   strict `style-src` CSP can block markup-parsed styles a content script
   injects. The few properties that decide *where* the host sits are set
   `!important` inline, since a page-wide `* { }` rule could otherwise move it.
-- **Hit area** — the rail is 4px wide but the dock carries a transparent 32px
-  apron on its left, so it looks like a sliver and behaves like a button.
+- **Hit area** — only the 4px rail opens the card on hover. Once open, the card
+  is part of the hover area.
 - **It reads nothing.** The panel only draws itself and sends a message; the
   DOM capture still happens in the background worker via
   `chrome.scripting.executeScript`, and still only after an explicit click.
-- **Consent parity** — the popup decides whether to prompt by calling
-  `is_known_learning_url` directly; a content script can't. So the panel asks
-  the worker (`focus_page_consent_check` → `focus_page_needs_consent` in
-  `src/bin/background.rs`) and renders its own inline confirm from the answer.
-  Keeping that list in Rust means the two entry points can't drift into
-  disagreeing about which sites skip the prompt.
+- **Consent parity** — both entry points request a document through
+  `get_focus_page_target`. For the panel the worker uses the sending document;
+  for the popup it uses the active tab. Both ask when AI is on, then send the
+  pinned target with `add_focus_page_learning`.
 - **Settings** — the panel reads `USE_AI_SUMMARY` from `chrome.storage.local`,
   the same key the popup's checkbox writes; unset means off. It sends an empty
   `dateOverride` (i.e. today), since the date field is transient popup state
@@ -269,9 +266,9 @@ warning users see.
 
 - Rust edition 2024, one crate, two binary targets
 - Each content source lives in its own module under [`src/learning/`](src/learning/)
-- `chrome.*` bindings are confined to [`browser.rs`](src/browser.rs) (tabs,
-  scripting, runtime messaging) and [`storage.rs`](src/storage.rs)
-  (`storage.local`). Nothing else in the Rust reaches for a browser API directly
+- Rust `chrome.*` bindings live in [`browser.rs`](src/browser.rs) (tabs,
+  scripting, messaging, pending drafts) and [`storage.rs`](src/storage.rs)
+  (settings and history).
 - Anything the worker should expose to JS needs a `#[wasm_bindgen]` export in
   [`src/bin/background.rs`](src/bin/background.rs) **and** a matching handler in
   [`extension/background.js`](extension/background.js) — the two are edited together
