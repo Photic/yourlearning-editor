@@ -70,8 +70,23 @@ chrome.tabs.onRemoved.addListener((tabId) => {
   chrome.storage.session.remove(`learning_draft:${tabId}`).catch(console.error);
 });
 
+// Manifest scripts do not replace panels in documents that are already open.
+async function restoreOpenTabPanels() {
+  try {
+    const tabs = await chrome.tabs.query({ discarded: false });
+    await Promise.allSettled(tabs
+      .filter(({ id, url }) => Number.isInteger(id) && id >= 0 && isWebUrl(url)
+        && !url.startsWith("https://yourlearning.ibm.com/add-learning"))
+      .map(({ id }) => chrome.scripting.executeScript({ target: { tabId: id }, files: ["panel.js"] })));
+  } catch (error) {
+    console.warn("[OWLS] Could not restore panels in open tabs:", error);
+  }
+}
+
+chrome.runtime.onStartup.addListener(restoreOpenTabPanels);
 chrome.runtime.onInstalled.addListener(({ reason }) => {
   if (reason === "update") chrome.storage.local.remove("PENDING_ADD_LEARNING").catch(console.error);
+  if (reason === "install" || reason === "update" || reason === "chrome_update") return restoreOpenTabPanels();
 });
 
 function isWebUrl(url) {

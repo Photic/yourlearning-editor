@@ -20,7 +20,9 @@ const pages = new Map();
 const draftsOpened = [];
 const requests = [];
 const localInputs = [];
-let onMessage, onClosed, activeTab, id, holdHistoryRead, failOpening, respond, wasmLoads = 0;
+const openTabs = [];
+const panelInjections = [];
+let onMessage, onClosed, onInstalled, onStartup, activeTab, id, holdHistoryRead, failOpening, respond, wasmLoads = 0;
 let modelListener, failModel;
 
 function page(url, title = "Reading notes", text = sampleText) {
@@ -56,7 +58,8 @@ function mockStorage(store) {
 globalThis.chrome = {
   runtime: {
     getURL: (path) => `chrome-extension://owls/${path}`,
-    onInstalled: { addListener() {} },
+    onInstalled: { addListener: (fn) => { onInstalled = fn; } },
+    onStartup: { addListener: (fn) => { onStartup = fn; } },
     onMessage: { addListener: (fn) => { onMessage = fn; } },
     async getContexts() { return modelListener ? [{}] : []; },
     async sendMessage(message) {
@@ -89,7 +92,9 @@ globalThis.chrome = {
   } : undefined,
   storage: { local: mockStorage(local), session: mockStorage(session) },
   tabs: {
-    query: async () => [{ id: activeTab, url: pages.get(activeTab).url }],
+    query: async ({ discarded }) => discarded === false
+      ? openTabs.filter((tab) => !tab.discarded)
+      : [{ id: activeTab, url: pages.get(activeTab).url }],
     get: async () => ({ status: "complete" }),
     async create({ url }) {
       const tabId = ++id;
@@ -106,7 +111,14 @@ globalThis.chrome = {
     onRemoved: { addListener: (fn) => { onClosed = fn; } },
   },
   scripting: {
-    async executeScript({ target, func, args = [] }) {
+    async executeScript({ target, files, func, args = [] }) {
+      if (files) {
+        assert.deepEqual(files, ["panel.js"]);
+        assert.deepEqual(Object.keys(target), ["tabId"]);
+        panelInjections.push(target.tabId);
+        if (target.tabId === 1) throw new Error("This site does not allow injection");
+        return [];
+      }
       const current = pages.get(target.tabId);
       if (!current || (target.documentIds && !target.documentIds.includes(current.documentId))) {
         throw new Error("No matching document in the selected tab.");
@@ -147,6 +159,8 @@ beforeEach(() => {
   draftsOpened.length = 0;
   requests.length = 0;
   localInputs.length = 0;
+  openTabs.length = 0;
+  panelInjections.length = 0;
   modelListener = undefined;
   failModel = false;
   id = 100;
@@ -179,6 +193,22 @@ function form(tabId) {
 function history() {
   return local.get("learning_history");
 }
+
+test("startup and updates restore panels in open web tabs without reading pages or opening drafts", async () => {
+  openTabs.push(
+    { id: 1, url: firstUrl },
+    { id: 2, url: secondUrl },
+    { id: 3, url: destination + "?return=true" },
+    { id: 4, url: "chrome://settings/" },
+    { id: 5, url: firstUrl, discarded: true },
+    { id: 6 },
+  );
+  for (const reason of ["install", "update", "chrome_update"]) await onInstalled({ reason });
+  await onStartup();
+  assert.deepEqual(panelInjections, [1, 2, 1, 2, 1, 2, 1, 2]);
+  assert.deepEqual(requests, []);
+  assert.deepEqual(draftsOpened, []);
+});
 
 test("summary consent stays with the selected document when focus changes", async () => {
   tabPage(1, firstUrl, "First page", `First page notes. ${sampleText}`);

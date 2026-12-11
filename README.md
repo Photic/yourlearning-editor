@@ -17,6 +17,8 @@ Unzip the chosen archive. In your browser's extensions page (`chrome://extension
 
 In Local AI, turn on **Use local AI summary** in the popup. The model runs on the CPU; it doesn't need WebGPU or the browser's built-in AI. It summarizes the first 3,000 characters of the extracted text or YouTube captions and works best in English. Loading a source URL or fetching captions still needs internet access. Firefox is not supported by either package yet.
 
+OWLS restores the side panel on open web pages after browser startup or an update without reloading the pages. If an old panel stops responding, refresh just the source tab or use **Add Page Learning** in the popup.
+
 If the form takes too long to load, reload the draft's YourLearning tab to retry. Pending autofill drafts last until they're filled, their tab closes, or the browser or extension restarts.
 
 ## Build and test

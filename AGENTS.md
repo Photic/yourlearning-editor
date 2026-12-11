@@ -223,6 +223,10 @@ the right edge of the viewport that expands into a card on hover.
   `!important` inline, since a page-wide `* { }` rule could otherwise move it.
 - **Hit area** — only the 4px rail opens the card on hover. Once open, the card
   is part of the hover area.
+- **Restart/update recovery** — on startup, installation, or a browser or
+  extension update, `background.js` injects `panel.js` into already open web
+  tabs without reloading them. YourLearning forms and discarded tabs are skipped.
+  The script replaces its edition's stale panel and does not duplicate a live one.
 - **It reads nothing.** The panel only draws itself and sends a message; the
   DOM capture still happens in the background worker via
   `chrome.scripting.executeScript`, and still only after an explicit click.
@@ -242,9 +246,8 @@ the right edge of the viewport that expands into a card on hover.
   having been opened. The dock starts out hidden and is revealed once the read
   resolves, since a rail that flashes up on a page where it was switched off is
   worse than one that arrives a few milliseconds late. A
-  `chrome.storage.onChanged` listener applies later flips live: a content
-  script only re-runs on navigation, so without it a stale rail would sit on
-  every already-open tab and read as the switch not having worked.
+  `chrome.storage.onChanged` listener applies later flips live without
+  reloading the tabs.
 - **Fullscreen** — `fullscreenchange` (and the `webkit` variant) toggles
   `display: none` on the dock, so the rail disappears while a video is playing
   edge to edge. Chrome hides it for free in the common case, because the

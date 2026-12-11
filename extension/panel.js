@@ -13,15 +13,10 @@
 // `chrome.scripting.executeScript`, and still only after an explicit click.
 
 (function () {
-  // Injected once per tab. `all_frames` is false in the manifest, but a page
-  // that navigates without a full reload (or a second registration during
-  // development) can still run this twice.
-  if (window.__owlsPanelInjected) return;
-  window.__owlsPanelInjected = true;
-
-  // Chrome runs content scripts on XML and plain-text documents too, where
-  // there's no sensible place to hang a floating UI.
-  if (!document.body || !(document.documentElement instanceof HTMLElement)) return;
+  // The tab can navigate between the worker's URL check and script injection.
+  if (location.href.startsWith("https://yourlearning.ibm.com/add-learning")
+    || !document.body || !(document.documentElement instanceof HTMLElement)) return;
+  if (window.__owlsPanelInjected?.isConnected) return;
 
   // How long a terminal message (added / failed) stays pinned open before the
   // rail collapses back to its resting state.
@@ -33,6 +28,7 @@
   // ever having been opened.
   const SHOW_PANEL_KEY = "SHOW_PAGE_PANEL";
   const localAI = chrome.runtime.getManifest().permissions.includes("offscreen");
+  const edition = localAI ? "local-ai" : "standard";
   const summaryKey = localAI ? "USE_LOCAL_AI_SUMMARY" : "USE_AI_SUMMARY";
 
   // ── Host element ───────────────────────────────────────────────────────────
@@ -41,6 +37,7 @@
   // properties that decide *where* this sits are set !important inline, since
   // they're the ones a page-wide `* { }` rule could otherwise walk over.
   const host = document.createElement("owls-panel");
+  host.dataset.owlsEdition = edition;
   const hostStyle = {
     position: "fixed",
     top: "0",
@@ -202,7 +199,15 @@
   const card = dock.querySelector(".card");
   const rail = dock.querySelector(".rail");
 
+  // Older builds left an unmarked panel behind when the extension reloaded.
+  for (const previous of document.querySelectorAll(":root > owls-panel")) {
+    const owner = previous.dataset.owlsEdition;
+    const legacyPanel = !owner && previous.style.position === "fixed"
+      && previous.style.zIndex === "2147483647" && previous.style.getPropertyPriority("z-index") === "important";
+    if (owner === edition || legacyPanel) previous.remove();
+  }
   document.documentElement.appendChild(host);
+  window.__owlsPanelInjected = host;
 
   // ── State ──────────────────────────────────────────────────────────────────
 
@@ -303,6 +308,13 @@
 
   // ── Actions ────────────────────────────────────────────────────────────────
 
+  function renderRequestError(error) {
+    const message = String(error?.message ?? error);
+    renderResult(!globalThis.chrome?.runtime?.id || /extension context invalidated/i.test(message)
+      ? "OWLS was reloaded. Refresh this tab or use Add Page Learning in the popup."
+      : message, true);
+  }
+
   async function onAddClick(event) {
     if (!event.isTrusted) return;
     renderBusy("Checking…");
@@ -322,7 +334,7 @@
       if (useAiSummary && !localAI) renderConsent(() => void run(response.target, true));
       else void run(response.target, useAiSummary);
     } catch (e) {
-      renderResult(String(e?.message || e), true);
+      renderRequestError(e);
     }
   }
 
@@ -343,8 +355,7 @@
       if (response?.ok) renderResult("Draft opened. Review and submit in YourLearning.", false);
       else renderResult(response?.message || "Could not add this page.", true);
     } catch (e) {
-      // The worker was torn down, or the extension was reloaded underneath us.
-      renderResult(String(e?.message || e), true);
+      renderRequestError(e);
     }
   }
 
