@@ -262,6 +262,34 @@ test("the panel uses its own tab and only explicit approval enables a summary", 
   assert.equal(history()[0].url, secondUrl);
 });
 
+test("the panel adds the YouTube video selected from the homepage without a reload", async () => {
+  const home = "https://www.youtube.com/";
+  const video = "https://www.youtube.com/watch?v=example1234";
+  tabPage(1, home);
+  const sender = { tab: { id: 1, url: video }, frameId: 0, documentId: "doc-1", url: home };
+  pages.get(1).url = video;
+  respond = (url) => {
+    assert.equal(url, video);
+    return new Response('ytInitialPlayerResponse = {"videoDetails":{"title":"Learning video","lengthSeconds":"300"}};');
+  };
+
+  const selection = await message("get_focus_page_target", {}, sender);
+  assert.deepEqual(selection, { ok: true, target: { tabId: 1, documentId: "doc-1", url: video } });
+  assert.equal((await capture(selection.target, false, sender)).ok, true);
+  assert.deepEqual(requests.map(({ url }) => url), [video]);
+  const { draft } = await message("get_learning_draft", {}, form(draftsOpened[0]));
+  assert.equal(draft.title, "Learning video");
+  assert.equal(draft.url, video);
+  assert.equal(draft.minutes, 5);
+  assert.equal(draft.isVideo, true);
+
+  // Do not silently capture a different video if navigation happens after selection.
+  pages.get(1).url = video.replace("example1234", "another1234");
+  assert.equal((await capture(selection.target, true, sender)).ok, false);
+  assert.equal(requests.length, 1);
+  assert.equal(draftsOpened.length, 1);
+});
+
 test("concurrent adds keep their own drafts and the same-title history entries", async () => {
   const results = await Promise.all([add(firstUrl, localAI), add(secondUrl, localAI)]);
   assert.ok(results.every(({ ok }) => ok), JSON.stringify(results));

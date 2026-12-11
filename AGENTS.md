@@ -231,10 +231,12 @@ the right edge of the viewport that expands into a card on hover.
   DOM capture still happens in the background worker via
   `chrome.scripting.executeScript`, and still only after an explicit click.
 - **Consent parity** — both entry points request a document through
-  `get_focus_page_target`. For the panel the worker uses the sending document;
-  for the popup it uses the active tab. Standard asks before sharing text
-  with Hugging Face; Local AI runs without a cloud consent prompt. Both send the
-  pinned target with `add_focus_page_learning`.
+  `get_focus_page_target`. For the panel the worker reads the sending document's
+  current URL, not the URL Chrome recorded when the script loaded. This handles
+  YouTube switching from home to a video without a page reload. The popup uses
+  the active tab. Standard asks before sharing text with Hugging Face; Local AI
+  runs without a cloud consent prompt. Both send the pinned target with
+  `add_focus_page_learning`, which rejects changes after selection.
 - **Settings** — the popup and rail share the edition's summary preference
   (`USE_AI_SUMMARY` for Standard, `USE_LOCAL_AI_SUMMARY` for Local AI); unset
   means off. The panel checks the manifest's Local AI-only `offscreen`

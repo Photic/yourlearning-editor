@@ -11,25 +11,30 @@ const handlers = {
   },
 
   async get_focus_page_target(_message, sender) {
-    if (!isPopup(sender)) {
-      return { target: checkedTarget(sender.tab?.id, sender.documentId, sender.url, sender.frameId) };
+    let target;
+    let expectedUrl;
+    if (isPopup(sender)) {
+      const [tab] = await chrome.tabs.query({ active: true, lastFocusedWindow: true, windowType: "normal" });
+      if (!tab || !isWebUrl(tab.url)) throw new Error("Can't read this page. Open a web page and try again.");
+      target = { tabId: tab.id };
+      expectedUrl = tab.url;
+    } else {
+      const { tabId, documentId } = checkedTarget(sender.tab?.id, sender.documentId, sender.url, sender.frameId);
+      // sender.url can still be the initial URL after same-document navigation.
+      target = { tabId, documentIds: [documentId] };
     }
 
-    const [tab] = await chrome.tabs.query({ active: true, lastFocusedWindow: true, windowType: "normal" });
-    if (!tab || !isWebUrl(tab.url)) throw new Error("Can't read this page. Open a web page and try again.");
-
-    const [document] = await chrome.scripting.executeScript({
-      target: { tabId: tab.id },
-      func: () => location.href,
-    });
-    if (document?.result !== tab.url) throw new Error("The page changed. Try again from the page you want to add.");
-    return { target: checkedTarget(tab.id, document.documentId, document.result, document.frameId) };
+    const [document] = await chrome.scripting.executeScript({ target, func: () => location.href });
+    if (expectedUrl && document?.result !== expectedUrl) {
+      throw new Error("The page changed. Try again from the page you want to add.");
+    }
+    return { target: checkedTarget(target.tabId, document?.documentId, document?.result, document?.frameId) };
   },
 
   async add_focus_page_learning(message, sender) {
     const { tabId, documentId, url } = message.target ?? {};
     checkedTarget(tabId, documentId, url, 0);
-    if (!isPopup(sender) && (sender.tab?.id !== tabId || sender.documentId !== documentId || sender.frameId !== 0 || sender.url !== url)) {
+    if (!isPopup(sender) && (sender.tab?.id !== tabId || sender.documentId !== documentId || sender.frameId !== 0)) {
       throw new Error("The page changed. Try again from the page you want to add.");
     }
     await ready;
