@@ -13,20 +13,12 @@ if [[ -z "$VERSION" ]]; then
 fi
 
 TAG="v$VERSION"
+node scripts/build-manifest.mjs "$TAG" >/dev/null
 
-echo "→ Bumping version to $VERSION"
-
-# Cargo.toml (root)
-sed -i '' "s/^version = \".*\"/version = \"$VERSION\"/" Cargo.toml
-
-# extension/manifest.json
-sed -i '' "s/\"version\": \".*\"/\"version\": \"$VERSION\"/" extension/manifest.json
-
-cargo update --workspace --offline
-
-echo "→ Committing version bump"
-git add Cargo.toml Cargo.lock extension/manifest.json
-git commit -m "chore: bump version to $VERSION"
+if [[ -n "$(git status --porcelain)" ]]; then
+  echo "Commit your changes before tagging a release." >&2
+  exit 1
+fi
 
 echo "→ Tagging $TAG"
 git tag -a "$TAG" -m "Release $TAG"

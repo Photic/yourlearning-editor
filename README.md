@@ -23,7 +23,7 @@ If the form takes too long to load, reload the draft's YourLearning tab to retry
 
 ## Build and test
 
-The popup and service worker are built with Rust and WebAssembly. Use Rust stable, Dioxus CLI 0.7.9, and Node.js 24 for the tests:
+The popup and service worker are built with Rust and WebAssembly. Use Rust stable, Dioxus CLI 0.7.9, and Node.js 24:
 
 ```sh
 rustup target add wasm32-unknown-unknown
@@ -38,3 +38,9 @@ node --test tests/*.test.mjs
 ```
 
 Each build replaces `dist/public`. Load that folder as an unpacked extension. The Local AI build downloads checksum-verified assets into `target/owls-local-ai`; the weights are not stored in Git. The tests use mock browser APIs and don't require an IBM account, a Hugging Face token, or access to the source sites.
+
+## Release versions
+
+Push a `vMAJOR.MINOR.PATCH` tag like `v1.2.1` and GitHub Actions sets the browser-visible version to `1.2.1` in both ZIPs. No manual manifest or Cargo version bump is needed.
+
+Local builds use the nearest version tag reachable from `HEAD`, or the manifest's default if no version tag is available. To test a specific version locally, use `OWLS_RELEASE_TAG=v1.2.1 ./build-extension.sh`.

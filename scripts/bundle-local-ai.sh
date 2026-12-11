@@ -53,13 +53,3 @@ fetch_checked 2f07c72751aed99790b8a4869cf2311df85a860b22ded05fa22803587a48922c \
 fetch_checked e9e90971a8e75a9a8ac0c6412e29c1202d079998389915aa485f46c816c3b4cc \
   "$ort_url/ThirdPartyNotices.txt" "$cache/ONNX-Runtime-NOTICES.txt"
 cp "$cache"/ONNX-Runtime-{LICENSE,NOTICES}.txt "$output/"
-
-node --input-type=module <<'JS'
-import { readFileSync, writeFileSync } from 'node:fs';
-const path = 'dist/public/manifest.json';
-const manifest = JSON.parse(readFileSync(path, 'utf8'));
-manifest.name = 'OWLS Local AI';
-manifest.minimum_chrome_version = '116'; // chrome.runtime.getContexts
-manifest.permissions.push('offscreen');
-writeFileSync(path, JSON.stringify(manifest, null, 2) + '\n');
-JS

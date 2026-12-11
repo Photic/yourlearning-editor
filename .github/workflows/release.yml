@@ -44,6 +44,7 @@ jobs:
       - name: Build and test the extension
         env:
           BUILD_FLAG: ${{ matrix.build_flag }}
+          OWLS_RELEASE_TAG: ${{ github.ref_type == 'tag' && github.ref_name || '' }}
         run: |
           ./build-extension.sh ${BUILD_FLAG:+"$BUILD_FLAG"}
           node --test tests/*.test.mjs

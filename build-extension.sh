@@ -6,11 +6,15 @@ set -euo pipefail
 # panel.js) into dist/public, ready to be loaded unpacked via
 # chrome://extensions.
 
-case "$#:${1:-}" in
+edition=${1:-}
+case "$#:$edition" in
   0:) ;;
   1:--local-ai) set -- --features local-ai ;;
   *) echo 'Usage: ./build-extension.sh [--local-ai]' >&2; exit 2 ;;
 esac
+
+release_tag=${OWLS_RELEASE_TAG:-$(git describe --tags --abbrev=0 --match 'v[0-9]*' HEAD 2>/dev/null || true)}
+manifest=$(node scripts/build-manifest.mjs "$release_tag" "$edition")
 
 # Start both the output directory and the popup's build directory from empty.
 #
@@ -71,10 +75,11 @@ if ! grep -q 'export const ready=' dist/public/background_wasm.js; then
   exit 1
 fi
 
-cp extension/manifest.json extension/background.js extension/content.js extension/panel.js dist/public/
+printf '%s\n' "$manifest" > dist/public/manifest.json
+cp extension/background.js extension/content.js extension/panel.js dist/public/
 cp extension/icon16.png extension/icon32.png extension/icon48.png extension/icon128.png LICENSE dist/public/
 
-if [[ $# -gt 0 ]]; then
+if [[ "$edition" == --local-ai ]]; then
   bash scripts/bundle-local-ai.sh
 fi
 

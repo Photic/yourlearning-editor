@@ -137,7 +137,7 @@ src/                    # One crate (`owls-ui`), two WASM binary targets
 assets/
   styles.css            # All popup styles (single stylesheet)
 extension/              # Static extension files, copied into the bundle as-is
-  manifest.json         # MV3 manifest
+  manifest.json         # MV3 manifest template and untagged fallback version
   background.js         # Service worker: waits for WASM and routes messages
   content.js            # Autofills the YourLearning form
   panel.js              # The in-page rail (see below)
@@ -145,9 +145,10 @@ extension/              # Static extension files, copied into the bundle as-is
   icon{16,32,48,128}.png
 dist/public/            # Build output — this is what you load unpacked
 build-extension.sh      # Builds Standard, or Local AI with --local-ai
+scripts/build-manifest.mjs # Set the packaged version from the Git tag and configure the edition
 scripts/bundle-local-ai.sh # Packages checksummed model/runtime assets
-tests/                  # Node tests for the form and packaged worker, no live requests
-release.sh              # Update the manifest and Cargo version/lockfile, then tag
+tests/                  # Node tests for the manifests, form and packaged worker
+release.sh              # Tag the current commit, push and publish the release
 add-learning.sh         # Standalone bash predecessor (yt-dlp → form fill);
                         # not part of the extension or its build
 ```
@@ -161,9 +162,12 @@ exports Dioxus's existing initialization promise so the worker waits for one
 WASM instance. `dist` and the `target/dx` output for both binaries are cleared
 before rebuilding to avoid shipping stale assets. Use dx 0.7.9 and the checked-in
 Cargo lockfile. The workflow builds and tests both editions on pull requests,
-`main`, and version tags. Version tags produce two ZIPs on the same draft GitHub
-release. Model weights and vendor files are downloaded at build time, verified,
-and cached under `target/owls-local-ai`, not checked into Git.
+`main`, and version tags. A `vMAJOR.MINOR.PATCH` tag sets `version` in both
+packaged manifests; it does not modify the source manifest or Cargo files. Local
+builds use the nearest reachable version tag unless `OWLS_RELEASE_TAG` is set.
+Version tags produce two ZIPs on the same draft GitHub release. Model weights
+and vendor files are verified and cached under `target/owls-local-ai`, not checked
+into Git.
 
 ---
 
