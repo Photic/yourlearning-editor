@@ -1,4 +1,4 @@
-use super::common::{build_description_analytics, finish_add_learning, hf_api_token, iso_date, split_duration, summarize_with_bart};
+use super::common::{build_description_analytics, finish_add_learning, iso_date, split_duration, summarize};
 use crate::http;
 use chrono::{Local, NaiveDate};
 use dioxus_logger::tracing;
@@ -76,20 +76,19 @@ pub(crate) async fn run_vimeo(url: &str, date_override: &str, use_ai_summary: bo
     };
 
     // Optionally summarise the description
-    let mut hf_warning: Option<String> = None;
-    let description = if !meta.description.is_empty() && use_ai_summary && hf_api_token().await.is_some() {
-        let summary_result = summarize_with_bart(&meta.description).await;
-        tracing::debug!("[Vimeo] Summary: {summary_result:?}");
+    let mut summary_warning = None;
+    let description = if !meta.description.is_empty() && use_ai_summary {
+        let summary_result = summarize(&meta.description).await;
         match summary_result {
             Ok(Some(s)) => s,
             Ok(None) => meta.description.clone(),
-            Err(e) => { hf_warning = Some(e); meta.description.clone() }
+            Err(e) => { summary_warning = Some(e); meta.description.clone() }
         }
     } else {
         meta.description.clone()
     };
 
-    let analytics = build_description_analytics(&meta.description, hf_warning);
+    let analytics = build_description_analytics(&meta.description, summary_warning);
 
     finish_add_learning(url, &title, hours, minutes, &date, &description, analytics).await
 }

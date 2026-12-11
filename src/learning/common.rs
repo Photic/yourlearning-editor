@@ -1,6 +1,7 @@
 use super::{apple_podcast, article, rss_podcast, spotify_podcast, vimeo, youtube};
-use crate::{browser, http, storage};
-use dioxus_logger::tracing;
+use crate::{browser, storage};
+#[cfg(not(feature = "local-ai"))]
+use crate::http;
 use dom_smoothie::{Article, Config, Readability};
 
 pub(crate) const YOURLEARNING_URL: &str = "https://yourlearning.ibm.com/add-learning";
@@ -97,32 +98,20 @@ mod source_tests {
     }
 }
 
-// ── HF Inference API (bart-large-cnn) ────────────────────────────────────────
+// ── Summarization ────────────────────────────────────────────────────────────
 
-/// Returns the HuggingFace API token stored in extension settings.
-pub(crate) async fn hf_api_token() -> Option<String> {
-    storage::get_setting("HF_API_TOKEN")
-        .await
-        .ok()
-        .flatten()
-        .filter(|value| !value.is_empty())
+#[cfg(feature = "local-ai")]
+pub(crate) async fn summarize(text: &str) -> Result<Option<String>, String> {
+    // shortcut: one 3,000-character excerpt; revisit if long-document summaries are needed.
+    let input: String = text.chars().take(3000).collect();
+    browser::summarize_locally(&input).await.map(Some)
+        .map_err(|error| format!("Local AI summary skipped — {error}"))
 }
 
-/// Calls the Hugging Face Inference API to summarise `text` using
-/// facebook/bart-large-cnn.
-///
-/// Returns:
-/// - `Ok(None)`       — no HF token configured, summary skipped.
-/// - `Ok(Some(text))` — summary produced successfully.
-/// - `Err(msg)`       — token present but the request failed (network error,
-///                      timeout, unexpected response). `msg` is for display.
-pub(crate) async fn summarize_with_bart(text: &str) -> Result<Option<String>, String> {
-    let token = match hf_api_token().await {
-        Some(t) => t,
-        None => {
-            tracing::debug!("[HF] HF_API_TOKEN not set — skipping summary.");
-            return Ok(None);
-        }
+#[cfg(not(feature = "local-ai"))]
+pub(crate) async fn summarize(text: &str) -> Result<Option<String>, String> {
+    let Some(token) = storage::get_setting("HF_API_TOKEN").await?.filter(|value| !value.is_empty()) else {
+        return Ok(None);
     };
 
     // bart-large-cnn has a 1 024-token input limit; truncate conservatively.
@@ -150,6 +139,7 @@ pub(crate) async fn summarize_with_bart(text: &str) -> Result<Option<String>, St
     parse_summary(status, &raw).map(Some)
 }
 
+#[cfg(not(feature = "local-ai"))]
 fn summary_retry_delay(status: u16, raw: &str) -> Option<i32> {
     if status != 503 {
         return None;
@@ -159,6 +149,7 @@ fn summary_retry_delay(status: u16, raw: &str) -> Option<i32> {
     Some((seconds.clamp(0.0, 10.0) * 1000.0) as i32)
 }
 
+#[cfg(not(feature = "local-ai"))]
 fn parse_summary(status: u16, raw: &str) -> Result<String, String> {
     if !(200..300).contains(&status) {
         return Err(format!("AI summary skipped — Hugging Face returned HTTP {status}."));
@@ -172,7 +163,7 @@ fn parse_summary(status: u16, raw: &str) -> Result<String, String> {
         .ok_or_else(|| "AI summary skipped — Hugging Face did not return a summary.".to_string())
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(feature = "local-ai")))]
 mod summary_tests {
     use super::{parse_summary, summary_retry_delay};
 

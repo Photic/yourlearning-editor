@@ -6,6 +6,8 @@ use js_sys;
 use storage::HistoryEntry;
 
 static CSS: Asset = asset!("/assets/styles.css");
+const LOCAL_AI: bool = cfg!(feature = "local-ai");
+const SUMMARY_PREF_KEY: &str = if LOCAL_AI { "USE_LOCAL_AI_SUMMARY" } else { "USE_AI_SUMMARY" };
 
 #[derive(Clone, PartialEq)]
 enum Tab {
@@ -170,10 +172,12 @@ pub fn App() -> Element {
                     onclick: move |_| active_tab.set(Tab::AddLearning),
                     "Add Learning"
                 }
-                button {
-                    class: if *active_tab.read() == Tab::HfToken { "tab tab--active" } else { "tab" },
-                    onclick: move |_| active_tab.set(Tab::HfToken),
-                    "HF Token"
+                if !LOCAL_AI {
+                    button {
+                        class: if *active_tab.read() == Tab::HfToken { "tab tab--active" } else { "tab" },
+                        onclick: move |_| active_tab.set(Tab::HfToken),
+                        "HF Token"
+                    }
                 }
                 button {
                     class: if *active_tab.read() == Tab::History { "tab tab--active" } else { "tab" },
@@ -227,7 +231,7 @@ fn AddLearningTab(active_tab: Signal<Tab>) -> Element {
     let mut url = use_signal(|| String::new());
     let mut date_override = use_signal(|| String::new());
     let mut use_ai_summary = use_signal(|| false);
-    let mut has_hf_token = use_signal(|| false);
+    let mut summary_ready = use_signal(|| LOCAL_AI);
     let mut last_entry: Signal<Option<HistoryEntry>> = use_signal(|| None);
     let mut is_running = use_signal(|| false);
     let toast: Signal<Option<Toast>> = use_context();
@@ -249,16 +253,11 @@ fn AddLearningTab(active_tab: Signal<Tab>) -> Element {
     };
 
     use_resource(move || async move {
-        let token = storage::get_setting("HF_API_TOKEN")
-            .await
-            .ok()
-            .flatten()
-            .filter(|s| !s.trim().is_empty());
-        let has_token = token.is_some();
-        has_hf_token.set(has_token);
-
-        let use_ai = storage::get_setting("USE_AI_SUMMARY").await.ok().flatten();
-        use_ai_summary.set(has_token && use_ai.as_deref() == Some("true"));
+        let ready = LOCAL_AI || storage::get_setting("HF_API_TOKEN")
+            .await.ok().flatten().is_some_and(|token| !token.trim().is_empty());
+        summary_ready.set(ready);
+        let use_ai = storage::get_setting(SUMMARY_PREF_KEY).await.ok().flatten();
+        use_ai_summary.set(ready && use_ai.as_deref() == Some("true"));
 
         refresh_last_entry().await;
     });
@@ -347,24 +346,21 @@ fn AddLearningTab(active_tab: Signal<Tab>) -> Element {
                     checked: *use_ai_summary.read(),
                     onchange: move |event| {
                         spawn(async move {
-                            if !event.checked() {
-                                use_ai_summary.set(false);
-                                let _ = storage::set_setting("USE_AI_SUMMARY", "false").await;
-                                return;
+                            let enabled = event.checked() && *summary_ready.read();
+                            use_ai_summary.set(enabled);
+                            let _ = storage::set_setting(SUMMARY_PREF_KEY, if enabled { "true" } else { "false" }).await;
+                            if event.checked() && !enabled {
+                                active_tab.set(Tab::HfToken);
                             }
-                            if *has_hf_token.read() {
-                                use_ai_summary.set(true);
-                                let _ = storage::set_setting("USE_AI_SUMMARY", "true").await;
-                                return;
-                            }
-                            use_ai_summary.set(false);
-                            let _ = storage::set_setting("USE_AI_SUMMARY", "false").await;
-                            active_tab.set(Tab::HfToken);
                         });
                     },
                     disabled: *is_running.read(),
                 }
-                "Use AI summary"
+                if LOCAL_AI {
+                    "Use local AI summary"
+                } else {
+                    "Use AI summary"
+                }
             }
         }
 
@@ -379,7 +375,7 @@ fn AddLearningTab(active_tab: Signal<Tab>) -> Element {
                     is_running.set(true);
                     spawn(async move {
                         match crate::browser::focus_page_target().await {
-                            Ok(target) if wants_summary => {
+                            Ok(target) if wants_summary && !LOCAL_AI => {
                                 is_running.set(false);
                                 let host = web_sys::Url::new(&target.url).map(|url| url.hostname()).unwrap_or_default();
                                 show_confirm_toast(
@@ -393,7 +389,7 @@ fn AddLearningTab(active_tab: Signal<Tab>) -> Element {
                                     }),
                                 );
                             }
-                            Ok(target) => run_focus_page(target, date, false).await,
+                            Ok(target) => run_focus_page(target, date, wants_summary).await,
                             Err(error) => {
                                 is_running.set(false);
                                 show_info_toast(toast, ToastKind::Error, error);

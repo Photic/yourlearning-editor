@@ -63,13 +63,14 @@ its episode title or description is missing from the direct responses. That
 fallback sends the episode URL, not the captured page. It can fail if Jina's
 anonymous rate limit is hit.
 
-**Consent** — AI summaries are off by default. With summaries on, both
-current-page actions ask before sending text to Hugging Face, regardless of the
-site. Chrome's tab ID, document ID, and URL are fixed before the prompt. The
-worker uses that document, not the currently active tab, and rejects navigation
-or a changed URL. Pasted articles whose text comes from the background-tab
-fallback are not sent to Hugging Face; open the page and use current-page
-capture to approve sharing instead.
+**Summaries** are off by default in both editions. In Standard, current-page
+capture asks before sending text to Hugging Face. Pasted articles whose text
+comes from the background-tab fallback are never sent to Hugging Face; use
+current-page capture to approve sharing instead. Local AI runs the bundled
+DistilBART model on the CPU and can summarize browser-loaded articles without
+a cloud consent prompt. It doesn't read the HF token or fall back to the cloud.
+Both editions pin current-page capture to the tab ID, document ID, and URL
+and reject navigation or a changed URL.
 
 **Entry date** — a user-supplied date wins. Articles and captured pages use
 today; videos and podcasts can use their publication date when available.
@@ -80,14 +81,14 @@ today; videos and podcasts can use their publication date when available.
 
 | Layer | Technology |
 |---|---|
-| Packaging | Chrome 106+, Manifest V3 |
+| Packaging | Manifest V3; Chrome 106+ for Standard, 116+ for Local AI |
 | Popup UI | Rust + [Dioxus](https://dioxuslabs.com/) 0.7, compiled to WASM (`src/main.rs`) |
 | Background worker | Rust compiled to WASM (`src/bin/background.rs`), loaded by `extension/background.js` |
 | Browser APIs | `wasm-bindgen` bindings to `chrome.*` — no JS wrapper library |
 | HTTP | JS `fetch()` via `wasm-bindgen` (`src/http.rs`) |
 | Persistence | `chrome.storage.local` for settings/history, `chrome.storage.session` for pending drafts |
 | Readability | [`dom_smoothie`](https://crates.io/crates/dom_smoothie) 0.18 |
-| AI summaries | Hugging Face Inference API (requires HF token) |
+| AI summaries | Standard: Hugging Face Inference API. Local AI: bundled DistilBART and Transformers.js over CPU WASM |
 
 The pipeline runs in the **background worker**, not the popup: Chrome tears a
 popup's JS down when it loses focus, but the service worker can keep running
@@ -95,6 +96,14 @@ subject to Chrome's time limits.
 The popup hands requests off via `chrome.runtime.sendMessage`. History writes
 and clears run in the worker under one lock. Adding a URL that is already in
 history moves it to the top; different URLs can have the same title.
+
+In Local AI, a WASM binding calls `extension/local-ai/bridge.js`, which opens
+an offscreen extension document. Its dedicated worker runs the local model
+with queued requests, a 25-second request limit, and a 60-second idle timeout
+to free the model. Only the bundled assets are used; the first 3,000 characters
+of source text are passed to it. Source metadata and captions still come from
+the internet. Firefox needs a separate extension port; the current manifest
+and capture path depend on Chromium APIs.
 
 The YourLearning content script requests only its own tab's draft. It waits for
 the form, verifies that the fields kept their values, then acknowledges autofill.
@@ -118,7 +127,7 @@ src/                    # One crate (`owls-ui`), two WASM binary targets
   http.rs               # JS fetch() bindings: GET / POST-JSON with timeout
   learning/
     mod.rs              # Re-exports the learning entry points
-    common.rs           # URL routing, readability, LIX, HF summary, draft handoff
+    common.rs           # URL routing, readability, LIX, summaries, draft handoff
     article.rs          # Article + focus-page handlers
     youtube.rs
     apple_podcast.rs
@@ -132,9 +141,11 @@ extension/              # Static extension files, copied into the bundle as-is
   background.js         # Service worker: waits for WASM and routes messages
   content.js            # Autofills the YourLearning form
   panel.js              # The in-page rail (see below)
+  local-ai/             # Offscreen bridge and model worker, Local AI only
   icon{16,32,48,128}.png
 dist/public/            # Build output — this is what you load unpacked
-build-extension.sh      # Builds both wasm targets, assembles dist/public
+build-extension.sh      # Builds Standard, or Local AI with --local-ai
+scripts/bundle-local-ai.sh # Packages checksummed model/runtime assets
 tests/                  # Node tests for the form and packaged worker, no live requests
 release.sh              # Update the manifest and Cargo version/lockfile, then tag
 add-learning.sh         # Standalone bash predecessor (yt-dlp → form fill);
@@ -149,8 +160,10 @@ hardcodes a hashed `.wasm` filename. The script renames the worker outputs and
 exports Dioxus's existing initialization promise so the worker waits for one
 WASM instance. `dist` and the `target/dx` output for both binaries are cleared
 before rebuilding to avoid shipping stale assets. Use dx 0.7.9 and the checked-in
-Cargo lockfile. The workflow runs Rust and Node regression tests on pull requests,
-main, and release tags; only tags can publish a draft release.
+Cargo lockfile. The workflow builds and tests both editions on pull requests,
+`main`, and version tags. Version tags produce two ZIPs on the same draft GitHub
+release. Model weights and vendor files are downloaded at build time, verified,
+and cached under `target/owls-local-ai`, not checked into Git.
 
 ---
 
@@ -163,7 +176,7 @@ would just float in the middle of a too-large window.
 
 - **Add Learning** — URL input, optional date override, optional AI summary
   toggle, and the "Add Page Learning" button that captures the active tab
-- **HF Token** — store/update the Hugging Face API token (`HF_API_TOKEN`)
+- **HF Token** (Standard only) — store/update the Hugging Face API token (`HF_API_TOKEN`)
 - **History** — every stored entry, newest first, with a total count and a
   Clear History button. Not paginated: `get_all_history` returns the lot
 - **Help** — FAQ and usage guide
@@ -215,12 +228,13 @@ the right edge of the viewport that expands into a card on hover.
   `chrome.scripting.executeScript`, and still only after an explicit click.
 - **Consent parity** — both entry points request a document through
   `get_focus_page_target`. For the panel the worker uses the sending document;
-  for the popup it uses the active tab. Both ask when AI is on, then send the
+  for the popup it uses the active tab. Standard asks before sharing text
+  with Hugging Face; Local AI runs without a cloud consent prompt. Both send the
   pinned target with `add_focus_page_learning`.
-- **Settings** — the panel reads `USE_AI_SUMMARY` from `chrome.storage.local`,
-  the same key the popup's checkbox writes; unset means off. It sends an empty
-  `dateOverride` (i.e. today), since the date field is transient popup state
-  and the rail has nowhere to put a date picker.
+- **Settings** — the popup and rail share the edition's summary preference
+  (`USE_AI_SUMMARY` for Standard, `USE_LOCAL_AI_SUMMARY` for Local AI); unset
+  means off. The panel checks the manifest's Local AI-only `offscreen`
+  permission to choose the preference. It sends an empty `dateOverride`.
 - **On/off** — the popup's Settings tab writes `SHOW_PAGE_PANEL`, and the panel
   hides itself (a `display: none` class on the dock, not a teardown, so it can
   come back) when it reads the literal `"false"`. Anything else, including an
@@ -274,8 +288,8 @@ warning users see.
   [`extension/background.js`](extension/background.js) — the two are edited together
 - The popup never runs the pipeline itself; it sends a message and awaits the
   result, so work survives the popup closing mid-flight
-- New static files under `extension/` must be added to the `cp` line in
-  `build-extension.sh`, or they won't reach `dist/public`
+- Add new static files to `build-extension.sh` (shared) or
+  `scripts/bundle-local-ai.sh` (Local AI only) so they reach `dist/public`.
 - `chrome.scripting.executeScript`'s `func` needs a real function reference, and
   the extension CSP forbids `unsafe-eval` — so injected functions are declared
   as `#[wasm_bindgen(inline_js = "…")]` rather than built from a string

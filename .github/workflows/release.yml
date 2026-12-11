@@ -12,6 +12,17 @@ permissions:
 jobs:
   build:
     runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        include:
+          - edition: standard
+            feature: ''
+            build_flag: ''
+            archive: owls-extension
+          - edition: local-ai
+            feature: local-ai
+            build_flag: --local-ai
+            archive: owls-extension-local-ai
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
@@ -23,29 +34,35 @@ jobs:
           node-version: 24
 
       - name: Test Rust
-        run: cargo test --locked --all-targets
+        env:
+          FEATURES: ${{ matrix.feature }}
+        run: cargo test --locked --all-targets --features "$FEATURES"
 
       - name: Install Dioxus CLI
         run: cargo install dioxus-cli --version '=0.7.9' --locked
 
       - name: Build and test the extension
+        env:
+          BUILD_FLAG: ${{ matrix.build_flag }}
         run: |
-          ./build-extension.sh
+          ./build-extension.sh ${BUILD_FLAG:+"$BUILD_FLAG"}
           node --test tests/*.test.mjs
 
       - name: Package extension
         if: startsWith(github.ref, 'refs/tags/v')
         env:
+          ARCHIVE: ${{ matrix.archive }}
           RELEASE_TAG: ${{ github.ref_name }}
         run: |
           mkdir -p out
-          (cd dist/public && zip -r "$GITHUB_WORKSPACE/out/owls-extension-${RELEASE_TAG}.zip" .)
+          (cd dist/public && zip -rq "$GITHUB_WORKSPACE/out/${ARCHIVE}-${RELEASE_TAG}.zip" .)
 
       - uses: actions/upload-artifact@v4
         if: startsWith(github.ref, 'refs/tags/v')
         with:
-          name: owls-extension
+          name: owls-${{ matrix.edition }}
           path: out/*.zip
+          compression-level: 0
           if-no-files-found: error
 
   release:
@@ -57,8 +74,9 @@ jobs:
     steps:
       - uses: actions/download-artifact@v4
         with:
-          name: owls-extension
+          pattern: owls-*
           path: out
+          merge-multiple: true
 
       - name: Create draft release
         uses: softprops/action-gh-release@v2
@@ -66,11 +84,15 @@ jobs:
           tag_name: ${{ github.ref_name }}
           name: "OWLS ${{ github.ref_name }}"
           body: |
-            Download `owls-extension-${{ github.ref_name }}.zip`, unzip it, then load it in your browser:
+            Choose one ZIP:
 
-            1. Go to `chrome://extensions`
-            2. Enable Developer mode
-            3. Click "Load unpacked" and select the unzipped folder
+            - **Standard** (`owls-extension-${{ github.ref_name }}.zip`): no local model. Optional Hugging Face summaries need a token and inference credits.
+            - **Local AI** (`owls-extension-local-ai-${{ github.ref_name }}.zip`): includes DistilBART for on-device summaries, no token needed. Requires Chrome 116+ or a compatible Chromium browser.
+
+            Unzip it, open `chrome://extensions`, enable Developer mode, and click **Load unpacked**. Enable only one edition at a time. In Local AI, turn on **Use local AI summary** in the popup.
           draft: true
           prerelease: false
-          files: out/*.zip
+          fail_on_unmatched_files: true
+          files: |
+            out/owls-extension-${{ github.ref_name }}.zip
+            out/owls-extension-local-ai-${{ github.ref_name }}.zip

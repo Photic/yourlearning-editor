@@ -1,6 +1,6 @@
 use super::common::{
-    compute_lix, extract_article, finish_add_learning, hf_api_token, lix_label,
-    summarize_with_bart, transcript_stats, web_source, ArticleDoc, Source,
+    compute_lix, extract_article, finish_add_learning, lix_label, summarize, transcript_stats,
+    web_source, ArticleDoc, Source,
 };
 use crate::{browser, http, storage};
 use chrono::{Local, NaiveDate};
@@ -74,11 +74,11 @@ pub(crate) async fn run_article(url: &str, date_override: &str, use_ai_summary: 
                 }
             };
             // The fallback can see signed-in text that wasn't in the pasted URL's response.
-            let warning = if use_ai_summary {
+            let warning = if use_ai_summary && !cfg!(feature = "local-ai") {
                 let message = "AI summary skipped for browser-loaded content. Open the page and use Add Page Learning to approve sharing its text.";
                 Some(warning.map_or_else(|| message.to_string(), |warning| format!("{warning} {message}")))
             } else { warning };
-            (doc, warning, false)
+            (doc, warning, use_ai_summary && cfg!(feature = "local-ai"))
         }
     };
 
@@ -153,14 +153,11 @@ async fn finish_learning_entry(
     let (hours, minutes) = (total_read_mins / 60, total_read_mins % 60);
 
     // ── Optionally summarise ─────────────────────────────────────────────────
-    let mut hf_warning: Option<String> = None;
-    let description = if use_ai_summary && hf_api_token().await.is_some() {
-        let summary_result = summarize_with_bart(body_text).await;
-
-        match summary_result {
-            Ok(Some(s)) => s,
-            Ok(None) => String::new(),
-            Err(e) => { hf_warning = Some(e); String::new() }
+    let mut summary_warning = None;
+    let description = if use_ai_summary {
+        match summarize(body_text).await {
+            Ok(summary) => summary.unwrap_or_default(),
+            Err(error) => { summary_warning = Some(error); String::new() }
         }
     } else {
         String::new()
@@ -169,7 +166,7 @@ async fn finish_learning_entry(
     // ── Analytics ────────────────────────────────────────────────────────────
     // Use the same adjusted reading time that was sent to YourLearning.
     let display_mins = total_read_mins;
-    let warning = match (extraction_warning, hf_warning) {
+    let warning = match (extraction_warning, summary_warning) {
         (Some(e), Some(h)) => Some(format!("{e}; {h}")),
         (Some(e), None) => Some(e),
         (None, Some(h)) => Some(h),

@@ -2,9 +2,12 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { beforeEach, test } from "node:test";
 import { setImmediate as tick } from "node:timers/promises";
+import { runInNewContext } from "node:vm";
 
 const bundle = new URL("../dist/public/", import.meta.url);
+const localAI = JSON.parse(readFileSync(new URL("manifest.json", bundle), "utf8")).permissions.includes("offscreen");
 const wasm = readFileSync(new URL("background_bg.wasm", bundle));
+const summaryText = `${"a".repeat(181)}é İstanbul`;
 const popup = { url: "chrome-extension://owls/index.html" };
 const destination = "https://yourlearning.ibm.com/add-learning";
 const sampleText = "Reading and reflection help us learn new things. A short break gives us time to think about today's lesson. ".repeat(12);
@@ -16,7 +19,9 @@ const session = new Map();
 const pages = new Map();
 const draftsOpened = [];
 const requests = [];
+const localInputs = [];
 let onMessage, onClosed, activeTab, id, holdHistoryRead, failOpening, respond, wasmLoads = 0;
+let modelListener, failModel;
 
 function page(url, title = "Reading notes", text = sampleText) {
   return { url, title, text, html: `<title>${title}</title><article><h1>${title}</h1><p>${text}</p></article>` };
@@ -53,7 +58,35 @@ globalThis.chrome = {
     getURL: (path) => `chrome-extension://owls/${path}`,
     onInstalled: { addListener() {} },
     onMessage: { addListener: (fn) => { onMessage = fn; } },
+    async getContexts() { return modelListener ? [{}] : []; },
+    async sendMessage(message) {
+      assert.equal(message.type, "summarize_locally");
+      const sender = { url: chrome.runtime.getURL("background.js") };
+      return new Promise((resolve) => assert.equal(modelListener(message, sender, resolve), true));
+    },
   },
+  offscreen: localAI ? {
+    async createDocument({ url }) {
+      assert.equal(url, "local-ai/offscreen.html");
+      assert.equal(modelListener, undefined);
+      runInNewContext(readFileSync(new URL("local-ai/offscreen.js", bundle), "utf8"), {
+        chrome: { runtime: {
+          getURL: chrome.runtime.getURL,
+          onMessage: { addListener: (fn) => { modelListener = fn; } },
+        } },
+        Worker: class {
+          postMessage(text) {
+            localInputs.push(text);
+            this.onmessage({ data: failModel ? {} : { summary: summaryText } });
+          }
+          terminate() {}
+        },
+        AbortSignal,
+        clearTimeout,
+        setTimeout: (fn, ms) => setTimeout(fn, ms).unref(),
+      });
+    },
+  } : undefined,
   storage: { local: mockStorage(local), session: mockStorage(session) },
   tabs: {
     query: async () => [{ id: activeTab, url: pages.get(activeTab).url }],
@@ -113,6 +146,9 @@ beforeEach(() => {
   pages.clear();
   draftsOpened.length = 0;
   requests.length = 0;
+  localInputs.length = 0;
+  modelListener = undefined;
+  failModel = false;
   id = 100;
   activeTab = 1;
   failOpening = false;
@@ -147,18 +183,21 @@ function history() {
 test("summary consent stays with the selected document when focus changes", async () => {
   tabPage(1, firstUrl, "First page", `First page notes. ${sampleText}`);
   tabPage(2, secondUrl, "Second page", `Second page notes. ${sampleText}`);
-  local.set("HF_API_TOKEN", fakeToken);
+  if (!localAI) local.set("HF_API_TOKEN", fakeToken);
   const chosen = await message("get_focus_page_target");
   assert.equal(chosen.target.tabId, 1);
   assert.equal(requests.length, 0);
+  assert.equal(localInputs.length, 0);
   activeTab = 2;
   respond = (url, init) => {
     assert.equal(new URL(url).hostname, "router.huggingface.co");
     assert.match(JSON.parse(init.body).inputs, /First page notes/);
-    return Response.json([{ summary_text: `${"a".repeat(181)}é İstanbul` }]);
+    return Response.json([{ summary_text: summaryText }]);
   };
   assert.equal((await capture(chosen.target, true)).ok, true);
-  assert.equal(requests.length, 1);
+  assert.equal(requests.length, localAI ? 0 : 1);
+  assert.equal(localInputs.length, localAI ? 1 : 0);
+  if (localAI) assert.match(localInputs[0], /First page notes/);
   const { draft } = await message("get_learning_draft", {}, form(draftsOpened[0]));
   assert.equal(draft.url, firstUrl);
   assert.match(draft.description, /İstanbul/);
@@ -175,6 +214,7 @@ test("navigation or a changed URL invalidates approval", async () => {
   pages.get(1).documentId = "new-document-at-same-url";
   assert.equal((await capture(target, true)).ok, false);
   assert.deepEqual(requests, []);
+  assert.deepEqual(localInputs, []);
   assert.deepEqual(draftsOpened, []);
 });
 
@@ -188,11 +228,12 @@ test("the panel uses its own tab and only explicit approval enables a summary", 
   assert.equal((await capture({ ...target, tabId: 1 }, true, sender)).ok, false);
   assert.equal((await capture(target, undefined, sender)).ok, true);
   assert.deepEqual(requests, []);
+  assert.deepEqual(localInputs, []);
   assert.equal(history()[0].url, secondUrl);
 });
 
 test("concurrent adds keep their own drafts and the same-title history entries", async () => {
-  const results = await Promise.all([add(firstUrl), add(secondUrl)]);
+  const results = await Promise.all([add(firstUrl, localAI), add(secondUrl, localAI)]);
   assert.ok(results.every(({ ok }) => ok), JSON.stringify(results));
   const [first, second] = draftsOpened;
   const firstForm = form(first);
@@ -200,6 +241,11 @@ test("concurrent adds keep their own drafts and the same-title history entries",
   const firstDraft = await message("get_learning_draft", { tabId: second }, firstForm);
   const secondDraft = await message("get_learning_draft", {}, secondForm);
   assert.equal(firstDraft.draft.isVideo, false);
+  if (localAI) {
+    assert.equal(localInputs.length, 2);
+    assert.equal(firstDraft.draft.description, summaryText);
+    assert.equal(secondDraft.draft.description, summaryText);
+  }
   assert.deepEqual(new Set([firstDraft.draft.url, secondDraft.draft.url]), new Set([firstUrl, secondUrl]));
   assert.deepEqual(new Set(history().map(({ url }) => url)), new Set([firstUrl, secondUrl]));
   assert.equal((await message("get_learning_draft", {}, { ...firstForm, url: firstUrl })).ok, false);
@@ -257,10 +303,50 @@ test("only video sources ask the form to select Video", async () => {
   assert.equal((await message("get_learning_draft", {}, form(draftsOpened[0]))).draft.isVideo, true);
 });
 
-test("pasted links never auto-summarize text from the browser-tab fallback", async () => {
-  local.set("HF_API_TOKEN", fakeToken);
+test("browser-loaded articles can be summarized locally but are never sent to Hugging Face", async () => {
+  if (!localAI) local.set("HF_API_TOKEN", fakeToken);
   respond = () => new Response(null, { status: 403 });
   assert.equal((await add(firstUrl, true)).ok, true);
   assert.deepEqual(requests.map(({ url }) => url), [firstUrl]);
-  assert.match(history()[0].info.warning, /summary skipped for browser-loaded content/);
+  if (localAI) {
+    assert.equal(localInputs.length, 1);
+    const { draft } = await message("get_learning_draft", {}, form(draftsOpened[0]));
+    assert.equal(draft.description, summaryText);
+  } else {
+    assert.match(history()[0].info.warning, /summary skipped for browser-loaded content/);
+  }
+});
+
+test("existing YouTube captions make it into the summary and draft", async () => {
+  if (!localAI) local.set("HF_API_TOKEN", fakeToken);
+  const url = "https://www.youtube.com/watch?v=example1234";
+  const captionUrl = "https://www.youtube.com/api/timedtext?v=example1234";
+  const metadata = JSON.stringify({ videoDetails: { title: "Reading video", lengthSeconds: "300" } });
+  respond = (requested, init) => {
+    if (requested === url) return new Response(`ytInitialPlayerResponse = ${metadata}; {"INNERTUBE_API_KEY":"fixture"}`);
+    if (requested === captionUrl) return new Response(`<body><p>${sampleText}</p></body>`);
+    if (new URL(requested).pathname === "/youtubei/v1/player") {
+      return Response.json({ captions: { playerCaptionsTracklistRenderer: { captionTracks: [{ languageCode: "en", baseUrl: captionUrl }] } } });
+    }
+    assert.equal(localAI, false);
+    assert.equal(new URL(requested).hostname, "router.huggingface.co");
+    assert.match(JSON.parse(init.body).inputs, /Reading and reflection/);
+    return Response.json([{ summary_text: summaryText }]);
+  };
+  assert.equal((await add(url, true)).ok, true);
+  assert.equal(history()[0].info.primaryLabel, "Transcript");
+  if (localAI) assert.match(localInputs[0], /Reading and reflection/);
+  const { draft } = await message("get_learning_draft", {}, form(draftsOpened[0]));
+  assert.equal(draft.description, summaryText);
+});
+
+test("local model failure still opens a draft and never falls back to the cloud", { skip: !localAI }, async () => {
+  local.set("HF_API_TOKEN", fakeToken);
+  failModel = true;
+  assert.equal((await add(firstUrl, true)).ok, true);
+  assert.equal(localInputs.length, 1);
+  assert.deepEqual(requests.map(({ url }) => url), [firstUrl]);
+  const { draft } = await message("get_learning_draft", {}, form(draftsOpened[0]));
+  assert.equal(draft.description, "");
+  assert.match(history()[0].info.warning, /Local AI summary skipped/);
 });

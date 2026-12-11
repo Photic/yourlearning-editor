@@ -1,4 +1,4 @@
-use super::common::{build_description_analytics, finish_add_learning, hf_api_token, split_duration, summarize_with_bart};
+use super::common::{build_description_analytics, finish_add_learning, split_duration, summarize};
 use crate::http;
 use chrono::{Local, NaiveDate};
 use dioxus_logger::tracing;
@@ -182,20 +182,19 @@ pub(crate) async fn run_rss_podcast(url: &str, date_override: &str, use_ai_summa
     };
 
     // ── Optionally summarise ──────────────────────────────────────────────────
-    let mut hf_warning: Option<String> = None;
-    let description = if use_ai_summary && hf_api_token().await.is_some() && !text_for_summary.is_empty() {
-        let summary_result = summarize_with_bart(&text_for_summary).await;
-        tracing::debug!("[RSS] Summary: {summary_result:?}");
+    let mut summary_warning = None;
+    let description = if use_ai_summary && !text_for_summary.is_empty() {
+        let summary_result = summarize(&text_for_summary).await;
         match summary_result {
             Ok(Some(s)) => s,
             Ok(None) => text_for_summary.clone(),
-            Err(e) => { hf_warning = Some(e); text_for_summary.clone() }
+            Err(e) => { summary_warning = Some(e); text_for_summary.clone() }
         }
     } else {
         text_for_summary.clone()
     };
 
-    let analytics = build_description_analytics(&text_for_summary, hf_warning);
+    let analytics = build_description_analytics(&text_for_summary, summary_warning);
 
     finish_add_learning(url, &title, hours, minutes, &date, &description, analytics).await
 }

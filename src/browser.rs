@@ -158,6 +158,22 @@ async fn wait_for_tab_then_read(tab_id: i32) -> Result<PageDom, String> {
     Err("Timed out waiting for the page to load.".to_string())
 }
 
+#[cfg(feature = "local-ai")]
+#[wasm_bindgen(module = "/extension/local-ai/bridge.js")]
+extern "C" {
+    #[wasm_bindgen(js_name = summarizeLocally)]
+    fn summarize_locally_js(text: &str) -> js_sys::Promise;
+}
+
+#[cfg(feature = "local-ai")]
+pub(crate) async fn summarize_locally(text: &str) -> Result<String, String> {
+    let value = wasm_bindgen_futures::JsFuture::from(summarize_locally_js(text))
+        .await
+        .map_err(|error| js_err(&error))?;
+    value.as_string().filter(|summary| !summary.trim().is_empty())
+        .ok_or_else(|| "The local model did not return a summary.".to_string())
+}
+
 /// Hands the add-learning request off to the background service worker (via
 /// `chrome.runtime.sendMessage`) so the work keeps running even if the popup
 /// closes before it finishes, then awaits its result.

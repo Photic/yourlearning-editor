@@ -32,6 +32,8 @@
   // an unset key means on, so a fresh install gets the rail without the popup
   // ever having been opened.
   const SHOW_PANEL_KEY = "SHOW_PAGE_PANEL";
+  const localAI = chrome.runtime.getManifest().permissions.includes("offscreen");
+  const summaryKey = localAI ? "USE_LOCAL_AI_SUMMARY" : "USE_AI_SUMMARY";
 
   // ── Host element ───────────────────────────────────────────────────────────
   // An unknown tag name rather than a <div>, so the host page's own CSS (which
@@ -308,17 +310,17 @@
     // Follow the popup's stored opt-in; unset means off.
     let useAiSummary = false;
     try {
-      const stored = await chrome.storage.local.get("USE_AI_SUMMARY");
-      useAiSummary = stored.USE_AI_SUMMARY === "true";
+      const stored = await chrome.storage.local.get(summaryKey);
+      useAiSummary = stored[summaryKey] === "true";
     } catch (e) {
-      console.debug("[OWLS] Could not read USE_AI_SUMMARY, assuming off:", e);
+      console.debug("[OWLS] Could not read the summary setting, assuming off:", e);
     }
 
     try {
       const response = await chrome.runtime.sendMessage({ type: "get_focus_page_target" });
       if (!response?.ok) throw new Error(response?.message || "Could not find this page.");
-      if (useAiSummary) renderConsent(() => void run(response.target, true));
-      else void run(response.target, false);
+      if (useAiSummary && !localAI) renderConsent(() => void run(response.target, true));
+      else void run(response.target, useAiSummary);
     } catch (e) {
       renderResult(String(e?.message || e), true);
     }

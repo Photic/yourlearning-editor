@@ -6,6 +6,12 @@ set -euo pipefail
 # panel.js) into dist/public, ready to be loaded unpacked via
 # chrome://extensions.
 
+case "$#:${1:-}" in
+  0:) ;;
+  1:--local-ai) set -- --features local-ai ;;
+  *) echo 'Usage: ./build-extension.sh [--local-ai]' >&2; exit 2 ;;
+esac
+
 # Start both the output directory and the popup's build directory from empty.
 #
 # dx names its assets by content hash and never removes the ones a previous
@@ -23,7 +29,7 @@ set -euo pipefail
 # build's copy sitting there looking current.
 rm -rf dist target/dx/owls-ui
 
-dx bundle --bin owls-ui --release --locked --debug-symbols false
+dx bundle --bin owls-ui --release --locked --debug-symbols false "$@"
 
 # dx's generated index.html preloads the module script with `crossorigin`,
 # but the <script type="module"> tag that actually loads it doesn't carry
@@ -43,7 +49,7 @@ mv dist/public/index.html.tmp dist/public/index.html
 # versa) from a previous build.
 rm -rf target/dx/background
 
-dx build --bin background --platform web --release --locked --debug-symbols false --inject-loading-scripts false
+dx build --bin background --platform web --release --locked --debug-symbols false --inject-loading-scripts false "$@"
 
 BG_ASSETS="target/dx/background/release/web/public/assets"
 BG_JS=$(find "$BG_ASSETS" -name 'background-*.js' | head -1)
@@ -66,7 +72,11 @@ if ! grep -q 'export const ready=' dist/public/background_wasm.js; then
 fi
 
 cp extension/manifest.json extension/background.js extension/content.js extension/panel.js dist/public/
-cp extension/icon16.png extension/icon32.png extension/icon48.png extension/icon128.png dist/public/
+cp extension/icon16.png extension/icon32.png extension/icon48.png extension/icon128.png LICENSE dist/public/
+
+if [[ $# -gt 0 ]]; then
+  bash scripts/bundle-local-ai.sh
+fi
 
 echo ""
 echo "✓ Extension assembled at dist/public"

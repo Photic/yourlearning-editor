@@ -1,4 +1,4 @@
-use super::common::{build_description_analytics, embedded_json_string, finish_add_learning, hf_api_token, iso_date, split_duration, summarize_with_bart};
+use super::common::{build_description_analytics, embedded_json_string, finish_add_learning, iso_date, split_duration, summarize};
 use crate::http;
 use chrono::{Local, NaiveDate};
 use dioxus_logger::tracing;
@@ -238,15 +238,14 @@ pub(crate) async fn run_spotify_podcast(url: &str, date_override: &str, use_ai_s
         iso_date(&meta.release_date).unwrap_or_else(|| Local::now().format("%Y/%m/%d").to_string())
     };
 
-    let mut hf_warning: Option<String> = None;
+    let mut summary_warning = None;
     let description = if meta.description.chars().count() > 1000 {
-        if use_ai_summary && hf_api_token().await.is_some() {
-            let summary_result = summarize_with_bart(&meta.description).await;
-            tracing::debug!("[Spotify] Summary: {summary_result:?}");
+        if use_ai_summary {
+            let summary_result = summarize(&meta.description).await;
             match summary_result {
                 Ok(Some(s)) => s,
                 Ok(None) => truncate_description(&meta.description),
-                Err(e) => { hf_warning = Some(e); truncate_description(&meta.description) }
+                Err(e) => { summary_warning = Some(e); truncate_description(&meta.description) }
             }
         } else {
             truncate_description(&meta.description)
@@ -255,7 +254,7 @@ pub(crate) async fn run_spotify_podcast(url: &str, date_override: &str, use_ai_s
         meta.description.clone()
     };
 
-    let analytics = build_description_analytics(&meta.description, hf_warning);
+    let analytics = build_description_analytics(&meta.description, summary_warning);
 
     let url = format!("https://open.spotify.com/episode/{episode_id}");
     finish_add_learning(&url, &title, hours, minutes, &date, &description, analytics).await

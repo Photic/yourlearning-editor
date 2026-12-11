@@ -1,7 +1,6 @@
-use super::common::{compute_lix, embedded_json_string, finish_add_learning, iso_date, lix_label, split_duration, summarize_with_bart, transcript_stats};
+use super::common::{compute_lix, embedded_json_string, finish_add_learning, iso_date, lix_label, split_duration, summarize, transcript_stats};
 use crate::{http, storage};
 use chrono::{Local, NaiveDate};
-use dioxus_logger::tracing;
 
 // ── YouTube metadata fetch ────────────────────────────────────────────────────
 
@@ -270,7 +269,7 @@ pub(crate) async fn run_youtube_learning(
         let transcript = fetch_captions(&url, &id).await;
         match transcript {
             Some(text) => {
-                let summary_result = summarize_with_bart(&text).await;
+                let summary_result = summarize(&text).await;
 
                 let lix = compute_lix(&text);
                 let (words, read_mins) = transcript_stats(&text);
@@ -291,8 +290,12 @@ pub(crate) async fn run_youtube_learning(
                 (description, Some(info))
             }
             None => {
-                tracing::debug!("[CC] No captions found");
-                (String::new(), None)
+                (String::new(), Some(storage::AnalyticsInfo {
+                    primary_label: "Transcript".to_string(),
+                    primary_value: "Unavailable".to_string(),
+                    lix: None,
+                    warning: Some("AI summary skipped — could not read this video's captions.".to_string()),
+                }))
             }
         }
     } else {

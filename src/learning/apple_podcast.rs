@@ -1,4 +1,4 @@
-use super::common::{build_description_analytics, finish_add_learning, hf_api_token, iso_date, split_duration, summarize_with_bart};
+use super::common::{build_description_analytics, finish_add_learning, iso_date, split_duration, summarize};
 use super::rss_podcast::{extract_xml_text, feed_items, parse_duration_str, parse_rfc2822_date};
 use crate::http;
 use chrono::{Local, NaiveDate};
@@ -266,20 +266,19 @@ pub(crate) async fn run_apple_podcast(url: &str, date_override: &str, use_ai_sum
             };
 
             // Optionally summarise the episode description
-            let mut hf_warning: Option<String> = None;
-            let description = if use_ai_summary && hf_api_token().await.is_some() && !ep_desc.is_empty() {
-                let summary_result = summarize_with_bart(&ep_desc).await;
-                tracing::debug!("[Apple] Summary: {summary_result:?}");
+            let mut summary_warning = None;
+            let description = if use_ai_summary && !ep_desc.is_empty() {
+                let summary_result = summarize(&ep_desc).await;
                 match summary_result {
                     Ok(Some(s)) => s,
                     Ok(None) => ep_desc.clone(),
-                    Err(e) => { hf_warning = Some(e); ep_desc.clone() }
+                    Err(e) => { summary_warning = Some(e); ep_desc.clone() }
                 }
             } else {
                 ep_desc.clone()
             };
 
-            let analytics = build_description_analytics(&ep_desc, hf_warning);
+            let analytics = build_description_analytics(&ep_desc, summary_warning);
 
             return finish_add_learning(url, &title, hours, minutes, &date, &description, analytics).await;
         }
@@ -308,20 +307,19 @@ pub(crate) async fn run_apple_podcast(url: &str, date_override: &str, use_ai_sum
         Local::now().format("%Y/%m/%d").to_string()
     };
 
-    let mut hf_warning: Option<String> = None;
-    let description = if use_ai_summary && hf_api_token().await.is_some() && !show_desc.is_empty() {
-        let summary_result = summarize_with_bart(&show_desc).await;
-        tracing::debug!("[Apple] Summary: {summary_result:?}");
+    let mut summary_warning = None;
+    let description = if use_ai_summary && !show_desc.is_empty() {
+        let summary_result = summarize(&show_desc).await;
         match summary_result {
             Ok(Some(s)) => s,
             Ok(None) => show_desc.clone(),
-            Err(e) => { hf_warning = Some(e); show_desc.clone() }
+            Err(e) => { summary_warning = Some(e); show_desc.clone() }
         }
     } else {
         show_desc.clone()
     };
 
-    let analytics = build_description_analytics(&show_desc, hf_warning);
+    let analytics = build_description_analytics(&show_desc, summary_warning);
 
     finish_add_learning(url, &title, hours, minutes, &date, &description, analytics).await
 }

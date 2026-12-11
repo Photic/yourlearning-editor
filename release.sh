@@ -63,14 +63,8 @@ if [[ "$(gh release view "$TAG" --json isDraft --jq '.isDraft' 2>/dev/null || tr
   exit 1
 fi
 
-RELEASE_NOTES='Download the extension zip below, unzip it, then load it in your browser:
-
-1. Go to `chrome://extensions`
-2. Enable Developer mode
-3. Click "Load unpacked" and select the unzipped folder'
-
 echo "→ Publishing release $TAG"
-gh release edit "$TAG" --draft=false --notes "$RELEASE_NOTES"
+gh release edit "$TAG" --draft=false
 
 echo ""
 echo "✓ Release $TAG is now public."
